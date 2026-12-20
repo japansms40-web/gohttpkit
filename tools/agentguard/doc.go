@@ -12,7 +12,7 @@
 //	agentguard check-commit-msg <文件>|--range A..B   提交说明：标题 / scope 白名单 / feat·fix·refactor·perf 的「测试：」行 / 会话尾注
 //	agentguard hook --agent claude|cursor|codex --event <事件>   三家 agent 钩子的薄适配
 //
-// shared_rules.md 是 AGENTS 共享段正本（go:embed），check-agents-docs 以它比对两仓 AGENTS.md。
+// shared_rules.md 是 AGENTS 共享段正本（go:embed），check-agents-docs 以它比对各仓库 AGENTS.md。
 //
 // 规范出处：docs/ENGINEERING_GOVERNANCE.md §3（agent 钩子语义）、§4（规则 → 强制手段）。
 //

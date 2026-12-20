@@ -20,9 +20,9 @@
 - 正文最后一段统一写真实验证结果：`测试：<命令及结果>`；未运行时写 `测试：未运行（原因）`。
 - 不复制或虚构作者、邮箱以及 `Co-Authored-By`、`Claude-Session`、`Codex-Session` 等会话尾注；只有真实参与者明确要求时才记录署名。
 - 每个提交只包含一个完整、可独立回滚的逻辑变更。提交前用 `git diff --cached` 复核范围和敏感信息，提交后用 `git show -s --format=%B HEAD` 核对最终提交信息。
-- Pull Request 应包含目的摘要、真实测试证据、关联问题、配置或迁移说明，并按 `.github/pull_request_template.md` 勾选清单；密钥和环境配置变更要单独标注，可见 UI 变更附截图。
+- Pull Request 应包含目的摘要、真实测试证据、关联问题、配置或迁移说明；密钥和环境配置变更要单独标注，可见 UI 变更附截图。仓库有 `.github/pull_request_template.md` 时按它勾选清单。
 
 ## 通用安全边界
 
-- 不把密码、Token、Cookie、Session、CSRF Token、代理凭据、真实账号或设备资料写入源码、测试夹具、日志、补丁和提交记录。密钥扫描（`pre-commit` 与 CI）是硬门禁。
+- 不把密码、Token、Cookie、Session、CSRF Token、代理凭据、账号私钥、真实账号或设备资料写入源码、测试夹具、日志、补丁和提交记录。仓库配有密钥扫描（`pre-commit`、`make secrets` 或 CI）时，它是硬门禁，不得绕过。
 - 环境差异通过环境变量、本机忽略文件或密钥管理提供。除非任务明确需要，不读取或输出 `.env`、本机代理配置和凭据文件内容。

@@ -12,10 +12,12 @@ import (
 )
 
 // agents_docs.go —— check-agents-docs：跨 agent 规则文件的一致性。
-//   shared-rules  AGENTS.md 里 shared-rules:start / end 之间的内容须与 agentguard 内嵌正本逐字一致（insgo 与 gohttpkit 共用这一段）
+//   shared-rules  AGENTS.md 里 shared-rules:start / end 之间的内容须与 agentguard 内嵌正本逐字一致（七个仓库共用这一段，名单见 sharedRules）
 //   cursor-globs  .cursor/rules/*.mdc 中非 alwaysApply 规则的每个 glob 至少匹配一个仓库文件（防目录改名后规则静默失效）
 
-// sharedRules 是 AGENTS 共享段正本。改共享段 = 改这份文件 + 两仓 AGENTS.md，再发 agentguard 新版本、下游升级。
+// sharedRules 是 AGENTS 共享段正本。改共享段 = 改这份文件 + 各仓库 AGENTS.md，再发 agentguard 新版本、下游升级。
+// 共用的仓库：gohttpkit、insgo、InsExecutor（这三个由 check-agents-docs 校验），
+// WaExecutor、execkit、INS_Cloud_Control_System、AppAutoToolsDf（没有接入校验，靠人工同步）。
 //
 //go:embed shared_rules.md
 var sharedRules string
@@ -114,7 +116,7 @@ func checkSharedRules(doc string) []string {
 	lead := strings.Count(block[:len(block)-len(strings.TrimLeft(block, " \t\r\n"))], "\n")
 	fileLine := startIdx + 1 + lead + line
 	return []string{agentsPath + ": shared-rules 段与 agentguard 内嵌正本不一致（" + agentsPath + " 第 " + strconv.Itoa(fileLine) +
-		" 行（段内第 " + strconv.Itoa(line) + " 行）起不同）；改共享段须同步 gohttpkit tools/agentguard/shared_rules.md 与两仓 AGENTS.md"}
+		" 行（段内第 " + strconv.Itoa(line) + " 行）起不同）；改共享段须同步 gohttpkit tools/agentguard/shared_rules.md 与各仓库 AGENTS.md"}
 }
 
 // readCursorRules 读 .cursor/rules 下全部 .mdc。

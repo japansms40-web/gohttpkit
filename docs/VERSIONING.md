@@ -31,6 +31,13 @@
 
 新增：`logger.Init`、`logger.Close`、`logger.Enabled`、`logger/loggertest`。
 
+## agentguard v0.2.1（`tools/agentguard/v0.2.1`，相对 v0.2.0）
+
+仅内嵌的 AGENTS 共享段正本变化，不含检查逻辑变化。
+
+- 共享段改为七个仓库通用的写法：PR 模板与密钥扫描两条按「仓库配有时」表述，禁止写入的资料补上账号私钥。
+- 下游升级时须在同一个提交里把 `AGENTS.md` 的共享段换成新正本，否则 `check-agents-docs` 会失败。
+
 ## agentguard v0.2.0（`tools/agentguard/v0.2.0`，相对 v0.1.6）
 
 仅工具升级，不含 gohttpkit 根模块导出 API 变化。下游升级 agentguard 不会自动启用新检查，按下列要点接入：
