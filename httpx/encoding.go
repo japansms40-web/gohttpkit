@@ -17,7 +17,7 @@ const (
 	EncodingZstd ContentEncoding = "zstd"
 	// EncodingGzip gzip 压缩。
 	EncodingGzip ContentEncoding = "gzip"
-	// EncodingDeflate raw deflate 压缩。
+	// EncodingDeflate deflate 压缩，zlib 封装与裸流都算。
 	EncodingDeflate ContentEncoding = "deflate"
 	// EncodingBr brotli 压缩。
 	EncodingBr ContentEncoding = "br"

@@ -2,6 +2,8 @@ package httpx
 
 import (
 	"context"
+	stderrors "errors"
+	"net"
 	"net/http"
 	"time"
 
@@ -27,6 +29,14 @@ const (
 	defaultExpectContinueTimeout = 5 * time.Second
 )
 
+// SOCKS5 代理拒绝凭据时的错误特征，来自 golang.org/x/net/internal/socks（标准库内置的那份文案相同）。
+// 那边只给出 *net.OpError 包着的一句文案，没有可判定的类型；依赖升级改了文案，client_test.go 里对着真实握手的用例会失败。
+const (
+	socksDialOp       = "socks connect"                           // SOCKS5 拨号失败时 *net.OpError 的 Op
+	socksAuthFailed   = "username/password authentication failed" // 代理判定用户名口令错误
+	socksNoAuthMethod = "no acceptable authentication methods"    // 代理不接受客户端给出的任何认证方式
+)
+
 // RetryPolicy 网络层重试策略。
 //
 // 只有 *TransportError（网络发送本身失败）才进入重试判断；HTTP 状态码不触发重试
@@ -42,7 +52,8 @@ type RetryPolicy struct {
 	BaseBackoff time.Duration
 	// MaxBackoff 单次退避封顶，0 = 不封顶。
 	MaxBackoff time.Duration
-	// IsRetryable 判断某个网络错误是否值得重试；nil 时用 errors.IsRetryableNetworkError。
+	// IsRetryable 判断某个网络错误是否值得重试；nil 时用默认判定：SOCKS5 代理拒绝凭据不重试，
+	// 其余交给 errors.IsRetryableNetworkError。
 	IsRetryable func(error) bool
 }
 
@@ -86,9 +97,35 @@ func normalizeRetry(p *RetryPolicy) RetryPolicy {
 		out.BaseBackoff = defaultRetryBackoff
 	}
 	if out.IsRetryable == nil {
-		out.IsRetryable = errors.IsRetryableNetworkError
+		out.IsRetryable = isRetryableSendError
 	}
 	return out
+}
+
+// isRetryableSendError 是默认的可重试判定：先排除代理拒绝凭据，其余交给 errors.IsRetryableNetworkError。
+// 给 normalizeRetry：调用方没有自带 IsRetryable 时使用。
+// 输入 err：发送失败的原因，可为 nil。
+// 返回：代理拒绝凭据 → false，凭据错换多少次连接都一样，与 HTTP 代理的 407 一致；其余按 IsRetryableNetworkError。
+// 凭据要先判：SOCKS5 拨号错误的文案都含关键词 "socks connect"，交给关键词表会全部归为可重试。
+func isRetryableSendError(err error) bool {
+	return !isSOCKSAuthRejected(err) && errors.IsRetryableNetworkError(err)
+}
+
+// isSOCKSAuthRejected 判断失败原因是不是 SOCKS5 代理拒绝了凭据。
+// 输入 err：可为 nil。逐层看 *net.OpError：SOCKS5 后面还接着 HTTP 代理时，标准库会在外面再包一层。
+// 返回：用户名口令被拒、没有可接受的认证方式 → true；连不上代理、代理连不上目标等 → false。
+func isSOCKSAuthRejected(err error) bool {
+	for {
+		opErr, ok := stderrors.AsType[*net.OpError](err)
+		if !ok {
+			return false
+		}
+		reason := opErr.Err.Error()
+		if opErr.Op == socksDialOp && (reason == socksAuthFailed || reason == socksNoAuthMethod) {
+			return true
+		}
+		err = opErr.Err
+	}
 }
 
 // Options 构造 Client 的参数。除 Headers 外全部可选。
@@ -105,7 +142,9 @@ type Options struct {
 	// ASN 代理出口 ASN（如 "AS64500" 或 "64500"）。仅写入 Transaction / 日志，本库不校验、不探测。
 	ASN string
 
-	// Timeout 整请求超时（连接 + 重定向 + 读体全程）。0 = 默认 30s。
+	// Timeout 单次尝试的时间上限（连接 + 重定向 + 读体全程）。0 / 负数 = 默认 30s。
+	// 不是整次调用的上限：每次重试重新计时，另加退避。默认配置（4 次尝试）最坏约 4×30s 加 1.4s 退避；
+	// 要限制整次调用，给 ctx 设截止时间。
 	Timeout time.Duration
 
 	// ResponseHeaderTimeout 等响应头的超时。0 / 负数回落 15s。
@@ -123,6 +162,8 @@ type Options struct {
 
 	// Retry 重试策略。nil → 默认策略（3 次 + 200/400/800ms）；
 	// 非 nil 则字面生效。用 NoRetry() 关掉重试，WithRetry(...) 自定义。
+	// 默认策略不区分请求方法，会重发「结果未知」的请求：请求体已经写完、但等响应头超时或连接被重置时，
+	// 服务端可能已经处理过，POST 仍会再发，默认最多执行 4 次。不能重复执行的请求必须用 NoRetry()。
 	Retry *RetryPolicy
 
 	// LogSummaryOnly 置 true 后 2xx/3xx 的 event=http.transaction 日志只打 6 个摘要字段
@@ -153,7 +194,7 @@ type Options struct {
 	SlowMS time.Duration
 }
 
-// timeout 返回归一化后的整请求超时。
+// timeout 返回归一化后的单次尝试超时。
 // 给 New：写进 http.Client.Timeout。
 // 输入：Options.Timeout；<=0 视为未配，不表示「关闭超时」。
 // 返回：>0 原样返回，否则默认 30s。

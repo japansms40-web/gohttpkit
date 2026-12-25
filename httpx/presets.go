@@ -30,12 +30,7 @@ func SpliceBeforeTerminal(chain Interceptors, items ...Interceptor) Interceptors
 	if len(chain) == 0 {
 		return append(Interceptors{}, items...)
 	}
-	n := len(chain)
-	out := make(Interceptors, 0, n+len(items))
-	out = append(out, chain[:n-1]...)
-	out = append(out, items...)
-	out = append(out, chain[n-1])
-	return out
+	return insertAt(chain, len(chain)-1, items)
 }
 
 // InsertBefore 把 items 插到第一个满足 match 的拦截器之前。
@@ -48,10 +43,7 @@ func InsertBefore(chain Interceptors, match func(Interceptor) bool, items ...Int
 	if idx < 0 || len(items) == 0 {
 		return chain
 	}
-	out := make(Interceptors, 0, len(chain)+len(items))
-	out = append(out, chain[:idx]...)
-	out = append(out, items...)
-	return append(out, chain[idx:]...)
+	return insertAt(chain, idx, items)
 }
 
 // InsertAfter 把 items 插到第一个满足 match 的拦截器之后。
@@ -62,10 +54,20 @@ func InsertAfter(chain Interceptors, match func(Interceptor) bool, items ...Inte
 	if idx < 0 || len(items) == 0 {
 		return chain
 	}
+	return insertAt(chain, idx+1, items)
+}
+
+// insertAt 把 items 插到 chain 的下标 at 处，at 及之后的元素顺延。
+// 给 SpliceBeforeTerminal / InsertBefore / InsertAfter。
+// 必须分配新切片而不在原链上 append：链由多个 Client 共享，就地改会串扰；容量恰好等于长度，
+// 调用方再往结果上 append 也会重新分配，不会互相覆盖。
+// 输入 chain / items：都不改写；at 须在 [0, len(chain)]，越界会 panic，由调用方保证。
+// 返回：始终是新切片。
+func insertAt(chain Interceptors, at int, items []Interceptor) Interceptors {
 	out := make(Interceptors, 0, len(chain)+len(items))
-	out = append(out, chain[:idx+1]...)
+	out = append(out, chain[:at]...)
 	out = append(out, items...)
-	return append(out, chain[idx+1:]...)
+	return append(out, chain[at:]...)
 }
 
 // Replace 把第一个满足 match 的拦截器换成 replacement。

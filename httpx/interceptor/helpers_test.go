@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -105,4 +106,17 @@ func captureInterceptorLogs(t *testing.T) *bytes.Buffer {
 	}
 	t.Cleanup(logger.Close)
 	return &buf
+}
+
+// hijack 接管请求所在的 TCP 连接，之后由调用方直接写字节并负责关闭；失败时记录错误并返回 nil。
+// 与 httpx/helpers_test.go 的同名夹具重复是有意的，原因见 newRecordingServer。
+//
+//goland:noinspection DuplicatedCode
+func hijack(t *testing.T, w http.ResponseWriter) *net.TCPConn {
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		t.Errorf("接管连接失败: %v", err)
+		return nil
+	}
+	return conn.(*net.TCPConn)
 }

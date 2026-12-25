@@ -213,7 +213,7 @@ http.Client.Do 返回错误                         httpx/interceptor
   → callServer 包装成 *httpx.TransportError     httpx/interceptor/do_http.go
   → retryInterceptor 用 errors.As 识别
   → RetryPolicy.IsRetryable 判断                httpx/options.go
-      └── 默认调用 IsRetryableNetworkError      errors/errors.go
+      └── 默认：代理拒绝 SOCKS5 凭据不重试，其余调用 IsRetryableNetworkError    errors/errors.go
   → 可重试：等待指数退避后重新执行 bridge + callServer
   → 重试耗尽：返回 *errors.RetryableError        errors/errors.go
 ```
@@ -467,5 +467,5 @@ HTTP、TLS、日志门面、并发和基础压缩能力主要使用 Go 标准库
 - 一个 `Client` 可以并发调用，但带会话状态的 `HeaderProvider` 必须由调用方保证并发安全；见 `httpx/client.go`、`httpx/headers.go`。
 - 不应跨账号或跨会话共享同一个 `Client`；它与 `HeaderProvider` 绑定。
 - `logger` 和 `traffic` 的注入点是进程级全局状态，修改会影响整个进程；见 `logger/logger.go`、`traffic/traffic.go`。
-- `Transaction` 快照与 `event=http.transaction` 日志都是原文，不做脱敏；见 `httpx/interceptor`。
+- `Transaction` 快照与 `event=http.transaction` 日志都是原文，不做脱敏；唯一例外是日志里的代理 URL，去掉用户信息，只留协议、主机、端口。见 `httpx/interceptor`。
 - 超时、重试、慢请求只认 `Options`，在 `httpx.New` 时固化；见 `httpx/options.go`。

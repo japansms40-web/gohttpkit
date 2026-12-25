@@ -15,14 +15,18 @@ import (
 // 单文件包：scheme 分支和拨号兜底都在这里，再拆只会让「解析」和「拨号」来回跳。
 
 // ApplyProxyToTransport 根据代理 URL 配置 http.Transport。
-// 给 httpx.NewTransport 或自建 Client 的配置方：socks5 改 DialContext，http/https 改 Proxy。
+// 给 httpx.NewTransport 或自建 Client 的配置方：socks5 改 DialContext 并清空 Proxy，http/https 只改 Proxy。
 // 输入：transport 在 proxyURL 非空时必须非 nil（否则是调用方违约，裸 panic，不包成类型错误）；
 // proxyURL 为空串表示不配置代理，不改 transport；scheme 不区分大小写。
 // 返回：空串 → nil；socks5 / http / https 成功 → nil 并改写对应字段；
 // 非法 URL → *InvalidProxyURLError；其它 scheme → *UnsupportedProxySchemeError{RawDialer:false}。
-// 例：ApplyProxyToTransport(tr, "socks5://127.0.0.1:1080") → nil，tr.DialContext 被改写；
+// 例：ApplyProxyToTransport(tr, "socks5://127.0.0.1:1080") → nil，tr.DialContext 被改写、tr.Proxy 为 nil；
 // ApplyProxyToTransport(tr, "ftp://h:1") → *UnsupportedProxySchemeError{Scheme:"ftp"}。
 // 非空 URL + nil transport 保持 panic：这是配置期违约，不是可恢复的解析失败。
+// 接 socks5 成功后 transport 已有的 Proxy 会被清空：http.DefaultTransport 的副本带着 ProxyFromEnvironment，
+// 留着它时，进程环境里有 HTTPS_PROXY 就会先经 socks5 再去连环境代理，出口不是预期的那个。
+// 接 http / https 时不动已有的 DialContext：它可能是调用方自带的（超时、绑网卡），函数值又无法比较是不是 socks5 拨号。
+// 所以同一个 transport 先接 socks5 再接 http 会变成经 socks5 连 http 代理；要换代理类型请新建 transport。
 func ApplyProxyToTransport(transport *http.Transport, proxyURL string) error {
 	if proxyURL == "" {
 		return nil
@@ -42,6 +46,7 @@ func ApplyProxyToTransport(transport *http.Transport, proxyURL string) error {
 			return err
 		}
 		transport.DialContext = DialContextWithProxy(dialer)
+		transport.Proxy = nil
 		return nil
 	case SchemeHTTP, SchemeHTTPS:
 		transport.Proxy = http.ProxyURL(u)

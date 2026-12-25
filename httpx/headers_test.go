@@ -4,8 +4,11 @@ package httpx_test
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/japansms40-web/gohttpkit/httpx"
@@ -171,4 +174,59 @@ func TestHeaderProviderFunc_Build返回nil原样nil(t *testing.T) {
 	if got != nil {
 		t.Fatal("显式返回 nil 应原样（bridge 会当成构头失败）")
 	}
+}
+
+// headerLines 把每行「头名:头值」的文本解析成头表，供模糊测试用一个字符串表达多个头。
+func headerLines(text string) map[string]string {
+	headers := map[string]string{}
+	for line := range strings.SplitSeq(text, "\n") {
+		name, value, _ := strings.Cut(line, ":")
+		headers[name] = value
+	}
+	return headers
+}
+
+// FuzzFilterHeadersByWhitelist 对抗任意候选头与白名单，两者都是每行一个「头名:头值」。
+// 不变量：结果非 nil；只含白名单里的头名；白名单给了固定值就用固定值；没给的，值来自不分大小写同名的候选头，
+// 且只在候选头里确实没有时才缺；两个入参都不被改动。
+func FuzzFilterHeadersByWhitelist(f *testing.F) {
+	f.Add("accept:*/*\nx-app:1", "accept:\nx-app:fixed\nmissing:")
+	f.Add("Accept:upper\naccept:lower\nACCEPT:shout", "aCCept:\nAccept:")
+	f.Add("", "")
+	f.Add("\u212a:kelvin", "k:") // 开尔文符号的小写是普通的 k
+	f.Fuzz(func(t *testing.T, candidates, allowed string) {
+		all, whitelist := headerLines(candidates), headerLines(allowed)
+		allBefore, whitelistBefore := maps.Clone(all), maps.Clone(whitelist)
+
+		got := httpx.FilterHeadersByWhitelist(all, whitelist)
+		if got == nil {
+			t.Fatal("结果不得为 nil")
+		}
+		if !maps.Equal(all, allBefore) || !maps.Equal(whitelist, whitelistBefore) {
+			t.Fatal("入参被改动")
+		}
+		for name := range got {
+			if _, ok := whitelist[name]; !ok {
+				t.Fatalf("放行了白名单外的头 %q", name)
+			}
+		}
+		for name, fixed := range whitelist {
+			lower := strings.ToLower(name) // 被测函数按小写比，不能换成 EqualFold：后者还会把 ſ 与 s 看作同名
+			var sameName []string          // 不分大小写同名的候选值
+			for candidate, value := range all {
+				if candidate == name || strings.ToLower(candidate) == lower {
+					sameName = append(sameName, value)
+				}
+			}
+			value, sent := got[name]
+			switch {
+			case fixed != "" && value != fixed:
+				t.Fatalf("头 %q = %q, want 固定值 %q", name, value, fixed)
+			case fixed == "" && sent != (len(sameName) > 0):
+				t.Fatalf("头 %q 发送=%v，候选值 %q", name, sent, sameName)
+			case fixed == "" && sent && !slices.Contains(sameName, value):
+				t.Fatalf("头 %q = %q，不在候选值 %q 里", name, value, sameName)
+			}
+		}
+	})
 }

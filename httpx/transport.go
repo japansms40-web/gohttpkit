@@ -1,9 +1,11 @@
 package httpx
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/japansms40-web/gohttpkit/netproxy"
@@ -62,8 +64,35 @@ func newTransport(proxyURL string, headerTimeout time.Duration) (*http.Transport
 		DisableCompression:    true,
 	}
 
-	if err := netproxy.ApplyProxyToTransport(transport, proxyURL); err != nil {
+	if err := applyProxy(transport, proxyURL, defaultTimeout); err != nil {
 		return nil, err
 	}
 	return transport, nil
+}
+
+// applyProxy 给 transport 接代理，并给 SOCKS5 拨号加上总时限。
+// 给 newTransport：时限作参数，用例才能用短时限验证。
+// 输入 transport：非 nil，就地改写；proxyURL：同 NewTransport，空串不改 transport；
+// dialTimeout：一次 SOCKS5 拨号的上限，含连上代理与握手，须 >0。
+// 返回：成功 nil；代理失败原样返回 netproxy 类型。
+// 为什么只管 SOCKS5：它会换掉带超时的 net.Dialer，而 net/http 拨号用的 ctx 脱离了请求的取消与截止时间，
+// 代理接受连接却不回握手时，每次尝试都会留下一个协程和一条连接。http / https 代理沿用原拨号器，
+// CONNECT 阶段标准库自带上限。
+func applyProxy(transport *http.Transport, proxyURL string, dialTimeout time.Duration) error {
+	if err := netproxy.ApplyProxyToTransport(transport, proxyURL); err != nil {
+		return err
+	}
+	scheme, _, _ := strings.Cut(proxyURL, ":")
+	if !strings.EqualFold(scheme, netproxy.SchemeSOCKS5.String()) {
+		return nil
+	}
+
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// 握手成功后 x/net 会清掉连接期限，这里取消 dialCtx 不影响已建立的连接。
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		return dial(dialCtx, network, addr)
+	}
+	return nil
 }

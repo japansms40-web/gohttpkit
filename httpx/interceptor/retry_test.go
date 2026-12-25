@@ -6,7 +6,10 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,6 +153,56 @@ func TestRetry_调用方ctx到期引起的失败不重试(t *testing.T) {
 	}
 }
 
+func TestRetry_调用方ctx带自定义cause时不重试(t *testing.T) {
+	// 标准库在 ctx 结束时返回 context.Cause 而不是 ctx.Err()；cause 文案命中关键词表也不算网络抖动。
+	cases := []struct {
+		name  string
+		cause error
+		start func(parent context.Context, cause error) (context.Context, context.CancelFunc)
+	}{
+		{
+			name:  "超时且 cause 文案含 timeout",
+			cause: errors.New("login timeout"),
+			start: func(parent context.Context, cause error) (context.Context, context.CancelFunc) {
+				return context.WithTimeoutCause(parent, 50*time.Millisecond, cause)
+			},
+		},
+		{
+			name:  "主动取消且 cause 文案含 eof",
+			cause: errors.New("upstream eof"),
+			start: func(parent context.Context, cause error) (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancelCause(parent)
+				timer := time.AfterFunc(50*time.Millisecond, func() { cancel(cause) })
+				return ctx, func() {
+					timer.Stop()
+					cancel(nil)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := captureInterceptorLogs(t)
+			srv := newRecordingServer(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+			c := newClient(t, srv.Server, nil)
+			ctx, cancel := tc.start(t.Context(), tc.cause)
+			defer cancel()
+
+			_, err := c.Get(ctx, "/x", nil)
+			t.Logf("err=%v (%T)", err, err)
+			if _, ok := errors.AsType[*kiterrors.RetryableError](err); ok {
+				t.Fatalf("调用方 ctx 结束不得包成 *RetryableError: %v", err)
+			}
+			if !errors.Is(err, tc.cause) {
+				t.Fatalf("应保留调用方给的 cause，err=%v", err)
+			}
+			if strings.Contains(buf.String(), httpx.EventHTTPRetry.Name()) {
+				t.Fatalf("不应打 http.retry 事件，logs=%s", buf.String())
+			}
+		})
+	}
+}
+
 func TestRetry_ctx仍存活时超时类错误照常重试(t *testing.T) {
 	// 模拟 http.Client.Timeout：错误链含 DeadlineExceeded，但调用方 ctx 仍存活，属网络层超时，应重试。
 	buf := captureInterceptorLogs(t)
@@ -193,6 +246,115 @@ func TestRetry_第二次成功打retrySucceeded(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "http.retry.succeeded") {
 		t.Fatal("重试成功必须打 event=http.retry.succeeded")
+	}
+}
+
+// —— 真实连接上的重试与取消并发。
+
+// hitCounter 按路径统计服务端收到的次数。并发模型：处理函数并发写，mu 保护 hits。
+type hitCounter struct {
+	mu   sync.Mutex
+	hits map[string]int
+}
+
+// add 记一次并返回该路径累计的次数。
+func (h *hitCounter) add(path string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hits[path]++
+	return h.hits[path]
+}
+
+func TestRetry_并发取消时不发多余请求(t *testing.T) {
+	const (
+		requests   = 48
+		maxRetries = 3
+	)
+	// cancelAt 是第几次到达服务端时取消，按请求序号轮流取 1、2、3、0；0 表示不取消，重试到次数用尽。
+	cancelAt := func(i int) int { return (i + 1) % (maxRetries + 1) }
+	ctxs := make([]context.Context, requests)
+	cancels := make([]context.CancelFunc, requests)
+	for i := range requests {
+		ctxs[i], cancels[i] = context.WithCancel(t.Context())
+		defer cancels[i]()
+	}
+
+	counter := &hitCounter{hits: map[string]int{}}
+	srv := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		i, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		if err != nil {
+			t.Errorf("意外的路径 %q", r.URL.Path)
+			return
+		}
+		if counter.add(r.URL.Path) == cancelAt(i) {
+			cancels[i]() // 先取消再断开：客户端看到失败时 ctx 必定已经结束
+		}
+		_ = hijack(t, w).Close()
+	})
+	c := newClient(t, srv.Server, func(o *httpx.Options) { o.Retry = httpx.WithRetry(maxRetries, time.Millisecond, 0) })
+
+	errs := make([]error, requests)
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Go(func() { _, errs[i] = c.PostForm(ctxs[i], "/"+strconv.Itoa(i), "amount=1") })
+	}
+	wg.Wait()
+	srv.Close() // 等处理函数全部返回，之后的计数才是最终值
+
+	for i, err := range errs {
+		wantHits, wantCanceled := cancelAt(i), true
+		if wantHits == 0 {
+			wantHits, wantCanceled = maxRetries+1, false
+		}
+		got := counter.hits["/"+strconv.Itoa(i)]
+		if got != wantHits || errors.Is(err, context.Canceled) != wantCanceled {
+			t.Errorf("请求 %d: 服务端收到 %d 次 err=%v, want %d 次、取消=%v", i, got, err, wantHits, wantCanceled)
+		}
+	}
+	t.Logf("服务端共收到 %d 次", srv.count())
+}
+
+func TestRetry_全部在退避时取消立即返回且不再发送(t *testing.T) {
+	const requests = 50
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) { _ = hijack(t, w).Close() })
+	var failed atomic.Int32
+	c := newClient(t, srv.Server, func(o *httpx.Options) {
+		o.Retry = &httpx.RetryPolicy{
+			MaxRetries:  3,
+			BaseBackoff: time.Minute,
+			// 归类之后紧接着就是退避：最后一个请求走到这里时，其余的都已在退避或即将退避。
+			IsRetryable: func(error) bool {
+				if failed.Add(1) == requests {
+					cancel()
+				}
+				return true
+			},
+		}
+	})
+
+	errs := make([]error, requests)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := range requests {
+		wg.Go(func() { _, errs[i] = c.PostForm(ctx, "/x", "amount=1") })
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	srv.Close()
+	t.Logf("耗时=%v 服务端收到 %d 次 首个 err=%v", elapsed, srv.count(), errs[0])
+	for i, err := range errs {
+		re, ok := errors.AsType[*kiterrors.RetryableError](err)
+		if !ok || re.Attempts != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("请求 %d: err = %v (%T), want 只尝试一次、因取消结束的 *RetryableError", i, err, err)
+		}
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("耗时 %v，取消没有打断一分钟的退避", elapsed)
+	}
+	if srv.count() != requests {
+		t.Fatalf("服务端收到 %d 次, want %d（每个请求恰好一次）", srv.count(), requests)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,9 @@ import (
 // 独立成文件：接入方第一眼看到的 API 与链框架、拦截器实现分开，避免打开包就陷进细节。
 //
 // 超时 / 重试 / 慢请求阈值在 New 时从 Options 固化；热路径不再回读。
+
+// maxRedirects 自动跟随重定向的次数上限，与标准库默认策略相同。
+const maxRedirects = 10
 
 // Client 一个 HTTP 客户端实例。
 //
@@ -66,8 +70,9 @@ func New(opts Options) (*Client, error) {
 
 	return &Client{
 		HTTPClient: &http.Client{
-			Transport: transport,
-			Timeout:   opts.timeout(),
+			Transport:     transport,
+			CheckRedirect: followRedirect,
+			Timeout:       opts.timeout(),
 		},
 		headers:      opts.Headers,
 		interceptors: opts.Interceptors,
@@ -75,6 +80,23 @@ func New(opts Options) (*Client, error) {
 		retry:        normalizeRetry(opts.Retry),
 		slowMS:       opts.slowMS(),
 	}, nil
+}
+
+// followRedirect 是 http.Client.CheckRedirect：沿用标准库的次数上限，并去掉标准库补的 Referer。
+// 给 New；NoRedirectChain 用自己的策略覆盖它。
+// 输入 req：即将发出的下一跳，标准库已复制好首个请求的头；via：已发出的请求，至少一个。
+// 返回：nil 表示继续跟随；已发出 maxRedirects 个请求 → *tooManyRedirectsError。
+// 为什么要去掉：bridge 直写小写 referer，标准库按规范写法找不到，就把上一跳的完整 URL（含查询串）
+// 写进 Referer 带给目标站，同一请求还会出现两个来源头。首个请求自带规范写法的 Referer 时是调用方的意思，保留。
+func followRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return &tooManyRedirectsError{limit: maxRedirects}
+	}
+	// Get / Del 只认规范写法的键，碰不到小写 referer。
+	if via[0].Header.Get(HeaderReferer) == "" {
+		req.Header.Del(HeaderReferer)
+	}
+	return nil
 }
 
 // RequestSpec 描述一次请求。除 Method / Path 外都可省略。
@@ -124,7 +146,7 @@ func (c *Client) Do(ctx context.Context, spec RequestSpec) ([]byte, error) {
 		fullURL = spec.Path
 	}
 	if len(spec.Params) > 0 {
-		fullURL += "?" + spec.Params.Encode()
+		fullURL = appendQuery(fullURL, spec.Params.Encode())
 	}
 
 	bodyData, err := EncodeRequestBody(spec.Body)
@@ -153,6 +175,17 @@ func (c *Client) Do(ctx context.Context, spec RequestSpec) ([]byte, error) {
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// appendQuery 把编码好的查询串接到 rawURL 末尾。
+// 输入 rawURL：可以已带查询串；query：非空，已编码，不带问号。
+// 返回：rawURL 已有查询串时用 & 连接，否则用 ?。
+// rawURL 带片段（#）时一律用 ? 接在末尾，参数会落进片段、不会发出。
+func appendQuery(rawURL, query string) string {
+	if strings.Contains(rawURL, "?") && !strings.Contains(rawURL, "#") {
+		return rawURL + "&" + query
+	}
+	return rawURL + "?" + query
 }
 
 // Get 发起 GET 请求（全量头）。
@@ -212,8 +245,8 @@ func (c *Client) RetryPolicy() RetryPolicy { return c.retry }
 // 例：client.Options().Timeout 是构造时写入的原值，不是归一化后的 timeout()。
 func (c *Client) Options() Options { return c.opts }
 
-// SetTimeout 设置整请求超时。
-// 给需要临时拉长/缩短单次超时的调用方。
+// SetTimeout 设置单次尝试的时间上限，每次重试重新计时。
+// 给需要临时拉长/缩短这一上限的调用方；口径同 Options.Timeout，只有 0 的含义不同。
 // 输入 timeout：直接写进共享 http.Client.Timeout；0 表示标准库「不超时」。
 // 返回：无。不得与并发中的请求同时调用，否则其它 in-flight 请求的超时会被一起改掉。
 // 例：client.SetTimeout(5*time.Second) 后后续 Do 使用 5s。

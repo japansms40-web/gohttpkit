@@ -3,7 +3,12 @@ package httpx_test
 // options_test.go —— Options / RetryPolicy 归一化的单元契约。
 
 import (
+	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"syscall"
 	"testing"
 	"time"
 
@@ -74,6 +79,39 @@ func TestRetryPolicy_归一化(t *testing.T) {
 			t.Fatalf("p = %+v", p)
 		}
 	})
+}
+
+// TestRetryPolicy_默认判定 只覆盖各分支的取舍；文案与真实依赖是否一致，由 client_test.go 里对着真实握手与真实连接的用例保证。
+func TestRetryPolicy_默认判定(t *testing.T) {
+	socks := func(cause error) error { return &net.OpError{Op: "socks connect", Net: "tcp", Err: cause} }
+	rejected := errors.New("username/password authentication failed")
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"普通错误", errors.New("invalid parameter"), false},
+		{"连接被断开", &url.Error{Op: "Get", URL: "https://x.example/", Err: io.EOF}, true},
+		{"SOCKS5 账密被拒", &url.Error{Op: "Get", URL: "https://x.example/", Err: socks(rejected)}, false},
+		{"SOCKS5 没有可接受的认证方式", socks(errors.New("no acceptable authentication methods")), false},
+		{"SOCKS5 后面还接着 HTTP 代理，账密被拒", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: socks(rejected)}, false},
+		{
+			"SOCKS5 连不上代理",
+			socks(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), true,
+		},
+		{"SOCKS5 代理回复主机不可达", socks(errors.New("unknown error host unreachable")), true},
+	}
+	p := newClientWith(t, httpx.Options{Headers: httpx.StaticHeaders{Base: "https://x.example"}}).RetryPolicy()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.IsRetryable(tc.err)
+			t.Logf("%v → %v", tc.err, got)
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestOptions_超时默认值(t *testing.T) {

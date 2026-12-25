@@ -19,16 +19,16 @@ var htmlSkipTags = map[string]bool{
 
 // ExtractHTMLText 从 HTML 中提取纯文本。
 // 给只关心可见文案的调用方（错误页识别、摘要）；需要抠 script 里 token 的场景不要用。
-// 输入 htmlContent：原始 HTML；空串原样返回；解析失败也原样返回输入（不报错）。
+// 输入 htmlContent：原始 HTML；空串原样返回；解析失败（嵌套过深）也原样返回输入，含标签与 script（不报错）。
 // 返回：遍历节点树取文本节点，忽略 script/style/noscript/iframe，去空白后用单个空格连接。
 // 例：ExtractHTMLText("<p>hi</p>") → "hi"；
-// ExtractHTMLText("") → ""；畸形输入解析失败 → 原串。
+// ExtractHTMLText("") → ""；嵌套过深解析失败 → 原串。
 // 使用警告：现代页面的关键数据（内联 JSON、token）恰恰在 script 里。
 // 需要从页面里抠 token 的场景【不要】用它，也不要挂 NewHTMLTextInterceptor —— 用原始 body。
 func ExtractHTMLText(htmlContent string) string {
 	doc, err := html.Parse(strings.NewReader(htmlContent))
 	if err != nil {
-		// coverage:ignore  golang.org/x/net/html.Parse 对残缺输入也成功，此分支仅防御解析器改口
+		// 残缺输入也能解析成功；只有嵌套超过解析器上限（x/net 当前为 512 层）才到这里
 		return htmlContent
 	}
 

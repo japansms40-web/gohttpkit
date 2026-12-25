@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	kiterrors "github.com/japansms40-web/gohttpkit/errors"
@@ -163,6 +168,40 @@ func TestBodyDecode_读体失败分流(t *testing.T) {
 	})
 }
 
+func TestBodyDecode_读体时对端发GOAWAY后断开不算可重试(t *testing.T) {
+	// 文案取自 net/http 的 HTTP/2 实现；与真实连接是否一致，由 httpx 的 client_test.go 里手写帧的用例保证。
+	const goAway = "http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode="
+	cases := []struct {
+		name      string
+		cause     error
+		retryable bool
+	}{
+		{"不带错误码", errors.New(goAway + `NO_ERROR, debug=""`), false},
+		{"带错误码", errors.New(goAway + `PROTOCOL_ERROR, debug=""`), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newClientWith(t, httpx.Options{
+				Headers: httpx.StaticHeaders{Base: "https://x.example"},
+				Interceptors: httpx.Interceptors{
+					interceptor.NewBodyDecodeInterceptor(),
+					httpx.InterceptorFunc(func(*httpx.Chain) (*httpx.Response, error) {
+						raw := &http.Response{Body: failReadCloser{err: tc.cause}}
+						return &httpx.Response{StatusCode: 200, Header: http.Header{}, Raw: raw}, nil
+					}),
+				},
+			})
+			_, err := c.Get(t.Context(), "/x", nil)
+			t.Logf("err=%v (%T)", err, err)
+			_, retryable := errors.AsType[*kiterrors.RetryableError](err)
+			_, readFailed := errors.AsType[*httpx.ReadResponseBodyError](err)
+			if !errors.Is(err, tc.cause) || retryable != tc.retryable || readFailed == tc.retryable {
+				t.Fatalf("err = %v (%T), want 可重试=%v，否则是 *ReadResponseBodyError", err, err, tc.retryable)
+			}
+		})
+	}
+}
+
 func TestBodyDecode_Close失败仍返回体(t *testing.T) {
 	buf := captureInterceptorLogs(t)
 	closeErr := errors.New("close pipe")
@@ -279,5 +318,472 @@ func TestBodyDecode_损坏gzip报ContentEncodingError(t *testing.T) {
 	}
 	if ce.Encoding != httpx.EncodingGzip {
 		t.Fatalf("Encoding=%q，应为 gzip", ce.Encoding)
+	}
+}
+
+// compressBytes 按 content-encoding 名压缩 p；deflate 为裸流。
+func compressBytes(t *testing.T, encoding string, p []byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	var w io.WriteCloser
+	var err error
+	switch encoding {
+	case "gzip":
+		w = gzip.NewWriter(&b)
+	case "deflate":
+		w, err = flate.NewWriter(&b, flate.DefaultCompression)
+	case "br":
+		w = brotli.NewWriter(&b)
+	case "zstd":
+		w, err = zstd.NewWriter(&b)
+	default:
+		t.Fatalf("未知编码 %q", encoding)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAndClose(t, w, p)
+	return b.Bytes()
+}
+
+// zlibBytes 用 zlib 封装压缩 p；dict 非空时写入预置字典标识。
+func zlibBytes(t *testing.T, level int, dict, p []byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w, err := zlib.NewWriterLevelDict(&b, level, dict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAndClose(t, w, p)
+	return b.Bytes()
+}
+
+// writeAndClose 写完 p 并关闭压缩器，任一步失败即 Fatal。
+func writeAndClose(t *testing.T, w io.WriteCloser, p []byte) {
+	t.Helper()
+	if _, err := w.Write(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBodyDecode_有编码头但体为空时返回空体(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		status int
+		chain  func() httpx.Interceptors
+	}{
+		{"200 空体", http.MethodGet, http.StatusOK, interceptor.DefaultChain},
+		{"HEAD", http.MethodHead, http.StatusOK, interceptor.DefaultChain},
+		{"204", http.MethodGet, http.StatusNoContent, interceptor.DefaultChain},
+		{"304", http.MethodGet, http.StatusNotModified, interceptor.DefaultChain},
+		{"禁重定向的 302", http.MethodGet, http.StatusFound, interceptor.NoRedirectChain},
+	}
+	for _, encoding := range []string{"gzip", "deflate", "br", "zstd"} {
+		for _, tc := range cases {
+			t.Run(encoding+" "+tc.name, func(t *testing.T) {
+				srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("content-encoding", encoding)
+					w.Header().Set("location", "/to")
+					w.WriteHeader(tc.status)
+				})
+				c := newClient(t, srv.Server, func(o *httpx.Options) { o.Interceptors = tc.chain() })
+				body, err := c.Do(t.Context(), httpx.RequestSpec{Method: tc.method, Path: "/x"})
+				t.Logf("body=%q err=%v status=%d", body, err, c.SnapshotResponseStatusCode())
+				if err != nil {
+					t.Fatalf("空体不该报错: %v", err)
+				}
+				if body == nil || len(body) != 0 {
+					t.Fatalf("body = %#v, want 非 nil 空切片", body)
+				}
+				if got := c.SnapshotResponseStatusCode(); got != tc.status {
+					t.Fatalf("status = %d, want %d", got, tc.status)
+				}
+			})
+		}
+	}
+}
+
+func TestBodyDecode_体被截断仍报错(t *testing.T) {
+	payload := []byte(strings.Repeat("截断用例的原文 truncated body ", 40))
+	for _, encoding := range []string{"gzip", "deflate", "br", "zstd"} {
+		full := compressBytes(t, encoding, payload)
+		half := len(full) / 2
+		cases := []struct {
+			name           string
+			sent, declared int // 实际发出的字节数与 content-length
+		}{
+			{"声明了长度但一个字节都没到", 0, len(full)},
+			{"声明了长度但只到一个字节", 1, len(full)},
+			{"声明了长度但只到一半", half, len(full)},
+			{"响应完整但只有一个字节", 1, 1},
+			{"响应完整但压缩流只有一半", half, half},
+		}
+		for _, tc := range cases {
+			t.Run(encoding+" "+tc.name, func(t *testing.T) {
+				srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("content-encoding", encoding)
+					w.Header().Set("content-length", strconv.Itoa(tc.declared))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(full[:tc.sent])
+				})
+				body, err := newClient(t, srv.Server, nil).Get(t.Context(), "/x", nil)
+				t.Logf("body=%d 字节 err=%v (%T)", len(body), err, err)
+				if err == nil || body != nil {
+					t.Fatalf("截断的体必须报错: body=%q err=%v", body, err)
+				}
+			})
+		}
+	}
+}
+
+func TestBodyDecode_deflate裸流与zlib封装都能解(t *testing.T) {
+	payload := []byte(strings.Repeat("deflate 用例原文 ", 40))
+	var stored bytes.Buffer // 不压缩的裸流：首块是 stored 块，首字节形态最接近 zlib 头
+	w, err := flate.NewWriter(&stored, flate.NoCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAndClose(t, w, payload)
+
+	cases := []struct {
+		name string
+		body []byte
+		want []byte
+	}{
+		{"裸流", compressBytes(t, "deflate", payload), payload},
+		{"裸流不压缩", stored.Bytes(), payload},
+		{"裸流解出空内容", compressBytes(t, "deflate", nil), []byte{}},
+		{"zlib 不压缩", zlibBytes(t, zlib.NoCompression, nil, payload), payload},
+		{"zlib 最快", zlibBytes(t, zlib.BestSpeed, nil, payload), payload},
+		{"zlib 默认", zlibBytes(t, zlib.DefaultCompression, nil, payload), payload},
+		{"zlib 最高压缩", zlibBytes(t, zlib.BestCompression, nil, payload), payload},
+		{"zlib 解出空内容", zlibBytes(t, zlib.DefaultCompression, nil, nil), []byte{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := getDeflate(t, tc.body)
+			t.Logf("首两字节=% x 解出 %d 字节 err=%v", tc.body[:2], len(got), err)
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("解压结果=%q err=%v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// getDeflate 让服务器以 content-encoding: deflate 返回 body，经默认链取回解码结果。
+func getDeflate(t *testing.T, body []byte) ([]byte, error) {
+	t.Helper()
+	srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-encoding", "deflate")
+		_, _ = w.Write(body)
+	})
+	return newClient(t, srv.Server, nil).Get(t.Context(), "/x", nil)
+}
+
+func TestBodyDecode_zlib封装无法解时报错(t *testing.T) {
+	payload := []byte(strings.Repeat("deflate 用例原文 ", 40))
+	t.Run("需要预置字典", func(t *testing.T) {
+		_, err := getDeflate(t, zlibBytes(t, zlib.DefaultCompression, []byte("dict"), payload))
+		t.Logf("err=%v (%T)", err, err)
+		ce, ok := errors.AsType[*httpx.ContentEncodingError](err)
+		if !ok || ce.Encoding != httpx.EncodingDeflate || !errors.Is(ce, zlib.ErrDictionary) {
+			t.Fatalf("err = %v (%T), want *ContentEncodingError{deflate, ErrDictionary}", err, err)
+		}
+	})
+	t.Run("校验和不符", func(t *testing.T) {
+		body := zlibBytes(t, zlib.DefaultCompression, nil, payload)
+		body[len(body)-1] ^= 0xff
+		_, err := getDeflate(t, body)
+		t.Logf("err=%v (%T)", err, err)
+		assertReadResponseBody(t, err, httpx.EncodingDeflate, zlib.ErrChecksum)
+	})
+}
+
+// stalledReadTimeout 读体挂住用例的截止时间：响应头必须在它之前到，否则失败会落在发请求阶段，负载高时留足余量
+const stalledReadTimeout = 500 * time.Millisecond
+
+// newStalledServer 起一个发完响应头与 partial 后挂住的服务器，客户端断开后处理函数才返回。
+func newStalledServer(t *testing.T, encoding string, partial []byte) *recordingServer {
+	t.Helper()
+	return newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-encoding", encoding)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(partial)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	})
+}
+
+func TestBodyDecode_读体时调用方ctx结束不算可重试(t *testing.T) {
+	payload := []byte(strings.Repeat("读体挂住用例 ", 40))
+	gz := compressBytes(t, "gzip", payload)
+	deflated := compressBytes(t, "deflate", payload)
+	loginTimeout := errors.New("login timeout") // 文案命中可重试关键词表
+
+	cases := []struct {
+		name     string
+		encoding httpx.ContentEncoding
+		partial  []byte
+	}{
+		{"未压缩一个字节都没到", httpx.EncodingIdentity, nil},
+		{"未压缩到了一部分", httpx.EncodingIdentity, payload[:10]},
+		{"gzip 一个字节都没到", httpx.EncodingGzip, nil},
+		{"gzip 头没到齐", httpx.EncodingGzip, gz[:5]},
+		{"gzip 数据到了一半", httpx.EncodingGzip, gz[:len(gz)/2]},
+		{"deflate 一个字节都没到", httpx.EncodingDeflate, nil},
+		{"deflate 只到一个字节", httpx.EncodingDeflate, deflated[:1]},
+		{"br 一个字节都没到", httpx.EncodingBr, nil},
+		{"zstd 一个字节都没到", httpx.EncodingZstd, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"时到截止时间", func(t *testing.T) {
+			srv := newStalledServer(t, tc.encoding.String(), tc.partial)
+			ctx, cancel := context.WithTimeout(t.Context(), stalledReadTimeout)
+			defer cancel()
+			_, err := newClient(t, srv.Server, nil).Get(ctx, "/x", nil)
+			t.Logf("err=%v (%T)", err, err)
+			assertReadResponseBody(t, err, tc.encoding, context.DeadlineExceeded)
+			if _, ok := errors.AsType[*kiterrors.RetryableError](err); ok {
+				t.Fatalf("调用方自己的截止时间不得包成 *RetryableError: %v", err)
+			}
+		})
+		t.Run(tc.name+"时带 cause 取消", func(t *testing.T) {
+			srv := newStalledServer(t, tc.encoding.String(), tc.partial)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			c := newClient(t, srv.Server, func(o *httpx.Options) {
+				// 响应头到了才取消，保证失败发生在读体阶段
+				o.OnResponseHeaders = func(context.Context, http.Header) {
+					time.AfterFunc(20*time.Millisecond, func() { cancel(loginTimeout) })
+				}
+			})
+			_, err := c.Get(ctx, "/x", nil)
+			t.Logf("err=%v (%T)", err, err)
+			assertReadResponseBody(t, err, tc.encoding, loginTimeout)
+			if _, ok := errors.AsType[*kiterrors.RetryableError](err); ok {
+				t.Fatalf("调用方取消不得包成 *RetryableError: %v", err)
+			}
+		})
+	}
+}
+
+func TestBodyDecode_读体时客户端自身超时归类不变(t *testing.T) {
+	payload := []byte(strings.Repeat("读体挂住用例 ", 40))
+	gz := compressBytes(t, "gzip", payload)
+	get := func(t *testing.T, encoding string, partial []byte) error {
+		t.Helper()
+		srv := newStalledServer(t, encoding, partial)
+		c := newClient(t, srv.Server, func(o *httpx.Options) { o.Timeout = stalledReadTimeout })
+		_, err := c.Get(t.Context(), "/x", nil)
+		t.Logf("err=%v (%T)", err, err)
+		return err
+	}
+	retryable := []struct {
+		name     string
+		encoding string
+		partial  []byte
+	}{
+		{"未压缩到了一部分", "", payload[:10]},
+		{"gzip 数据到了一半", "gzip", gz[:len(gz)/2]},
+		{"deflate 一个字节都没到", "deflate", nil},
+	}
+	for _, tc := range retryable {
+		t.Run(tc.name+"仍为 RetryableError", func(t *testing.T) {
+			err := get(t, tc.encoding, tc.partial)
+			if _, ok := errors.AsType[*kiterrors.RetryableError](err); !ok {
+				t.Fatalf("err = %v (%T), want *errors.RetryableError", err, err)
+			}
+		})
+	}
+	t.Run("gzip 一个字节都没到仍为 ContentEncodingError", func(t *testing.T) {
+		err := get(t, "gzip", nil)
+		ce, ok := errors.AsType[*httpx.ContentEncodingError](err)
+		if !ok || !errors.Is(ce, context.DeadlineExceeded) {
+			t.Fatalf("err = %v (%T), want *ContentEncodingError{DeadlineExceeded}", err, err)
+		}
+	})
+}
+
+// —— 真实连接上的断开与长度不符。
+
+// cutWait 等对端动作的上限，正常只要几毫秒；到了上限说明场景没有成立。
+const cutWait = 3 * time.Second
+
+func TestBodyDecode_连接在正文中途断开归为可重试且不重发(t *testing.T) {
+	const chunked = "Transfer-Encoding: chunked\r\n\r\n"
+	gz := string(compressBytes(t, "gzip", []byte(strings.Repeat("正文中途断开 ", 40))))
+	gzipHead := "Content-Encoding: gzip\r\nContent-Length: " + strconv.Itoa(len(gz)) + "\r\n\r\n"
+	cases := []struct {
+		name  string
+		sent  string // 状态行之后实际发出的响应头与正文
+		reset bool   // 断开方式：true 为 RST，false 为 FIN
+		cause error
+	}{
+		{"定长一个字节都没到，FIN", "Content-Length: 10\r\n\r\n", false, io.ErrUnexpectedEOF},
+		{"定长到了一半，FIN", "Content-Length: 10\r\n\r\nhello", false, io.ErrUnexpectedEOF},
+		{"定长到了一半，RST", "Content-Length: 10\r\n\r\nhello", true, syscall.ECONNRESET},
+		{"分块停在块中间，FIN", chunked + "a\r\nhello", false, io.ErrUnexpectedEOF},
+		{"分块停在块中间，RST", chunked + "a\r\nhello", true, syscall.ECONNRESET},
+		{"分块停在块边界、缺结束块，FIN", chunked + "5\r\nhello\r\n", false, io.ErrUnexpectedEOF},
+		{"没有长度、靠断开结束，RST", "Connection: close\r\n\r\nhello", true, syscall.ECONNRESET},
+		{"gzip 到了一半，FIN", gzipHead + gz[:len(gz)/2], false, io.ErrUnexpectedEOF},
+		{"gzip 到了一半，RST", gzipHead + gz[:len(gz)/2], true, syscall.ECONNRESET},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotHeaders := make(chan struct{}) // 客户端已收到响应头，之后的失败必然落在读体阶段
+			srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				conn := hijack(t, w)
+				defer func() { _ = conn.Close() }()
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n"+tc.sent)
+				select {
+				case <-gotHeaders:
+				case <-time.After(cutWait):
+					t.Error("客户端一直没收到响应头")
+				}
+				if tc.reset {
+					_ = conn.SetLinger(0)
+				}
+			})
+			// 沿用 newClient 的三次重试：读体在重试层之外，服务端已处理过的 POST 不能再发一次。
+			c := newClient(t, srv.Server, func(o *httpx.Options) {
+				o.OnResponseHeaders = func(context.Context, http.Header) { close(gotHeaders) }
+			})
+			body, err := c.PostForm(t.Context(), "/x", "amount=1")
+			t.Logf("body=%q err=%v (%T) 服务端收到 %d 次", body, err, err, srv.count())
+			re, ok := errors.AsType[*kiterrors.RetryableError](err)
+			if !ok || re.Attempts != 1 || !errors.Is(err, tc.cause) {
+				t.Fatalf("err = %v (%T), want *RetryableError 包着 %v", err, err, tc.cause)
+			}
+			if body != nil {
+				t.Fatalf("正文不完整时不该交出内容: %q", body)
+			}
+			if srv.count() != 1 {
+				t.Fatalf("服务端收到 %d 次, want 1", srv.count())
+			}
+		})
+	}
+}
+
+func TestBodyDecode_正文比声明的长时只取声明长度且多余字节不进下一个响应(t *testing.T) {
+	dropped := make(chan struct{}) // 客户端发现多余字节后关掉了这条连接
+	srv := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/long" {
+			_, _ = w.Write([]byte("clean"))
+			return
+		}
+		conn := hijack(t, w)
+		defer close(dropped)
+		defer func() { _ = conn.Close() }()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello, extra bytes")
+		_, _ = io.Copy(io.Discard, conn)
+	})
+	c := newClient(t, srv.Server, func(o *httpx.Options) { o.Retry = httpx.NoRetry() })
+	body, err := c.Get(t.Context(), "/long", nil)
+	t.Logf("多出字节的响应 body=%q err=%v", body, err)
+	if err != nil || string(body) != "hello" {
+		t.Fatalf("body=%q err=%v, want 只取声明的 5 个字节", body, err)
+	}
+	select {
+	case <-dropped:
+	case <-time.After(cutWait):
+		t.Fatal("连接上有多余字节，客户端没有丢弃它")
+	}
+	body, err = c.Get(t.Context(), "/next", nil)
+	t.Logf("下一次响应 body=%q err=%v", body, err)
+	if err != nil || string(body) != "clean" {
+		t.Fatalf("下一次响应被多余字节污染: body=%q err=%v", body, err)
+	}
+}
+
+// fuzzMaxBody 限制模糊输入的长度：压缩流的展开没有上限，几百字节就可能展开出几百兆。
+const fuzzMaxBody = 256
+
+// fuzzEncodings 是模糊测试选用的编码，下标由模糊输入取余得到；空串表示不带编码头，compress 是本库不解压的编码。
+var fuzzEncodings = []string{"gzip", "deflate", "br", "zstd", "", "compress"}
+
+// newLoopbackDecoder 返回一个只有解压层的客户端：假终端把请求体与 content-encoding 头当成响应交回，不出网。
+func newLoopbackDecoder(f *testing.F) *httpx.Client {
+	f.Helper()
+	loopback := httpx.InterceptorFunc(func(ch *httpx.Chain) (*httpx.Response, error) {
+		header := http.Header{}
+		header.Set("content-encoding", ch.Request().ExtraHeaders["content-encoding"])
+		raw := &http.Response{Body: io.NopCloser(bytes.NewReader(ch.Request().Body))}
+		return &httpx.Response{StatusCode: http.StatusOK, Header: header, Raw: raw}, nil
+	})
+	c, err := httpx.New(httpx.Options{
+		Headers:      httpx.StaticHeaders{Base: "https://x.example"},
+		Interceptors: httpx.Interceptors{interceptor.NewBodyDecodeInterceptor(), loopback},
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	return c
+}
+
+// FuzzBodyDecode 对抗任意响应体与编码的组合。
+// 不变量：绝不 panic；先压缩再解出的是原文；压缩流截断在任何位置都报错，不会当成完整内容交出；
+// 任意字节要么解出内容，要么是解压或读体的类型错误，且失败时不交出内容；不解压的编码原样返回。
+func FuzzBodyDecode(f *testing.F) {
+	gzipHeader := []byte{0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff}
+	for i := range fuzzEncodings {
+		f.Add(uint8(i), []byte("hello hello hello"), uint16(3))
+		f.Add(uint8(i), []byte{}, uint16(1))
+		f.Add(uint8(i), gzipHeader, uint16(0))
+		f.Add(uint8(i), []byte{0x78, 0x9c, 0x03}, uint16(2))             // zlib 封装
+		f.Add(uint8(i), []byte{0x28, 0xb5, 0x2f, 0xfd, 0x04}, uint16(5)) // zstd 帧头
+	}
+	c := newLoopbackDecoder(f)
+	f.Fuzz(func(t *testing.T, pick uint8, data []byte, cut uint16) {
+		if len(data) > fuzzMaxBody {
+			return
+		}
+		encoding := fuzzEncodings[int(pick)%len(fuzzEncodings)]
+		decode := func(body []byte) ([]byte, error) {
+			return c.Do(t.Context(), httpx.RequestSpec{
+				Body:         body,
+				ExtraHeaders: map[string]string{"content-encoding": encoding},
+			})
+		}
+
+		got, err := decode(data)
+		if _, known := httpx.ParseContentEncoding(encoding); !known {
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("编码 %q 应原样返回: got=%x err=%v", encoding, got, err)
+			}
+			return
+		}
+		if err != nil {
+			assertDecodeFailure(t, got, err)
+		}
+
+		packed := compressBytes(t, encoding, data)
+		if got, err = decode(packed); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("%s 往返不一致: 原文=%x 解出=%x err=%v", encoding, data, got, err)
+		}
+		prefix := packed[:1+int(cut)%len(packed)]
+		if len(prefix) == len(packed) {
+			return
+		}
+		got, err = decode(prefix)
+		if err == nil {
+			t.Fatalf("%s 流 %d 字节只到了 %d 字节，却当成完整内容交出 %x", encoding, len(packed), len(prefix), got)
+		}
+		assertDecodeFailure(t, got, err)
+	})
+}
+
+// assertDecodeFailure 断言解码失败时没有交出内容，且错误是解压、读体或可重试网络错误之一。
+func assertDecodeFailure(t *testing.T, body []byte, err error) {
+	t.Helper()
+	_, construct := errors.AsType[*httpx.ContentEncodingError](err)
+	_, read := errors.AsType[*httpx.ReadResponseBodyError](err)
+	_, retryable := errors.AsType[*kiterrors.RetryableError](err)
+	if body != nil || (!construct && !read && !retryable) {
+		t.Fatalf("解码失败应只给出类型错误: body=%x err=%v (%T)", body, err, err)
 	}
 }

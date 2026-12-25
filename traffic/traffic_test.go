@@ -105,20 +105,33 @@ func TestWrapConn_已注入则包装(t *testing.T) {
 	}
 }
 
-func TestStatConn_读路径(t *testing.T) {
-	wantErr := errors.New("read boom")
+func TestStatConn_读写路径(t *testing.T) {
+	readErr := errors.New("read boom")
+	writeErr := errors.New("write boom")
+	read, write := (*statConn).Read, (*statConn).Write
 	tests := []struct {
-		name      string
-		readN     int
-		readErr   error
-		wantR     int64
-		reported  bool
-		wantErrIs error
+		name         string
+		op           func(*statConn, []byte) (int, error) // 方向：read 或 write
+		conn         *fakeConn
+		wantN        int
+		wantErrIs    error
+		reported     bool
+		wantR, wantW int64 // 上报的读、写字节数；不上报时都是 0
 	}{
-		{name: "正常读上报", readN: 10, wantR: 10, reported: true},
-		{name: "读到0不上报", readN: 0, reported: false},
-		{name: "有数据且有错也上报", readN: 5, readErr: wantErr, wantR: 5, reported: true, wantErrIs: wantErr},
-		{name: "0字节带错不上报", readN: 0, readErr: wantErr, reported: false, wantErrIs: wantErr},
+		{name: "读：正常读上报", op: read, conn: &fakeConn{readN: 10}, wantN: 10, reported: true, wantR: 10},
+		{name: "读：读到0不上报", op: read, conn: &fakeConn{readN: 0}},
+		{
+			name: "读：有数据且有错也上报", op: read, conn: &fakeConn{readN: 5, readErr: readErr},
+			wantN: 5, wantErrIs: readErr, reported: true, wantR: 5,
+		},
+		{name: "读：0字节带错不上报", op: read, conn: &fakeConn{readErr: readErr}, wantErrIs: readErr},
+		{name: "写：正常写上报", op: write, conn: &fakeConn{writeN: 20}, wantN: 20, reported: true, wantW: 20},
+		{name: "写：写0不上报", op: write, conn: &fakeConn{writeN: 0}},
+		{
+			name: "写：有数据且有错也上报", op: write, conn: &fakeConn{writeN: 7, writeErr: writeErr},
+			wantN: 7, wantErrIs: writeErr, reported: true, wantW: 7,
+		},
+		{name: "写：0字节带错不上报", op: write, conn: &fakeConn{writeErr: writeErr}, wantErrIs: writeErr},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,12 +143,11 @@ func TestStatConn_读路径(t *testing.T) {
 				gotR, gotW = r, w
 			})
 
-			sc := &statConn{Conn: &fakeConn{readN: tt.readN, readErr: tt.readErr}}
-			n, err := sc.Read(make([]byte, 16))
-			t.Logf("readN=%d readErr=%v → n=%d err=%v reported=%v r=%d", tt.readN, tt.readErr, n, err, called, gotR)
+			n, err := tt.op(&statConn{Conn: tt.conn}, make([]byte, 16))
+			t.Logf("conn=%+v → n=%d err=%v reported=%v r=%d w=%d", *tt.conn, n, err, called, gotR, gotW)
 
-			if n != tt.readN {
-				t.Fatalf("n = %d, want %d", n, tt.readN)
+			if n != tt.wantN {
+				t.Fatalf("n = %d, want %d", n, tt.wantN)
 			}
 			if !errors.Is(err, tt.wantErrIs) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErrIs)
@@ -143,53 +155,8 @@ func TestStatConn_读路径(t *testing.T) {
 			if called != tt.reported {
 				t.Fatalf("上报状态 = %v, want %v", called, tt.reported)
 			}
-			if tt.reported && (gotR != tt.wantR || gotW != 0) {
-				t.Fatalf("上报值 = (%d, %d), want (%d, 0)", gotR, gotW, tt.wantR)
-			}
-		})
-	}
-}
-
-func TestStatConn_写路径(t *testing.T) {
-	wantErr := errors.New("write boom")
-	tests := []struct {
-		name      string
-		writeN    int
-		writeErr  error
-		wantW     int64
-		reported  bool
-		wantErrIs error
-	}{
-		{name: "正常写上报", writeN: 20, wantW: 20, reported: true},
-		{name: "写0不上报", writeN: 0, reported: false},
-		{name: "有数据且有错也上报", writeN: 7, writeErr: wantErr, wantW: 7, reported: true, wantErrIs: wantErr},
-		{name: "0字节带错不上报", writeN: 0, writeErr: wantErr, reported: false, wantErrIs: wantErr},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetHook(t)
-			var gotR, gotW int64
-			var called bool
-			SetHook(func(r, w int64) {
-				called = true
-				gotR, gotW = r, w
-			})
-
-			sc := &statConn{Conn: &fakeConn{writeN: tt.writeN, writeErr: tt.writeErr}}
-			n, err := sc.Write(make([]byte, 16))
-			t.Logf("writeN=%d writeErr=%v → n=%d err=%v reported=%v w=%d", tt.writeN, tt.writeErr, n, err, called, gotW)
-
-			if n != tt.writeN {
-				t.Fatalf("n = %d, want %d", n, tt.writeN)
-			}
-			if !errors.Is(err, tt.wantErrIs) {
-				t.Fatalf("err = %v, want %v", err, tt.wantErrIs)
-			}
-			if called != tt.reported {
-				t.Fatalf("上报状态 = %v, want %v", called, tt.reported)
-			}
-			if tt.reported && (gotW != tt.wantW || gotR != 0) {
-				t.Fatalf("上报值 = (%d, %d), want (0, %d)", gotR, gotW, tt.wantW)
+			if gotR != tt.wantR || gotW != tt.wantW {
+				t.Fatalf("上报值 = (%d, %d), want (%d, %d)", gotR, gotW, tt.wantR, tt.wantW)
 			}
 		})
 	}

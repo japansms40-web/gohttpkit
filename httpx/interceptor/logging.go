@@ -3,12 +3,17 @@ package interceptor
 import (
 	"context"
 	"log/slog"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/japansms40-web/gohttpkit/httpx"
 	"github.com/japansms40-web/gohttpkit/logger"
 )
+
+// invalidProxyForLog 代理 URL 无法可靠解析时写进日志的占位，代替原文。
+const invalidProxyForLog = "invalid_proxy_url"
 
 type loggingInterceptor struct{}
 
@@ -39,7 +44,7 @@ func (i *loggingInterceptor) Intercept(ch *httpx.Chain) (*httpx.Response, error)
 		attrs := []slog.Attr{
 			slog.String(httpx.LogFieldMethod, req.Method),
 			slog.String(httpx.LogFieldURL, req.FullURL),
-			slog.String(httpx.LogFieldProxy, c.Options().ProxyURL),
+			slog.String(httpx.LogFieldProxy, proxyForLog(c.Options().ProxyURL)),
 			slog.String(httpx.LogFieldExitIP, c.Options().ExitIP),
 			slog.String(httpx.LogFieldASN, c.Options().ASN),
 			slog.Any(httpx.LogFieldReqHeaders, req.ReqHeaders),
@@ -75,4 +80,19 @@ func emit(ctx context.Context, slow bool, attrs []slog.Attr) {
 		return
 	}
 	logger.InfoEvent(ctx, httpx.EventHTTPTransaction, attrs...)
+}
+
+// proxyForLog 返回可以写进日志的代理地址，只留协议、主机、端口。
+// 输入 proxyURL：Options.ProxyURL 原文，可带用户名口令，可为空串。
+// 返回：空串 → 空串（直连）；解析失败、没有主机、或主机之后还有 @ → invalidProxyForLog，不带原文。
+// 主机之后还有 @ 说明口令里有未转义的 / ? #，此时解析出的「主机」其实是用户名和口令的前半段。
+func proxyForLog(proxyURL string) string {
+	if proxyURL == "" {
+		return ""
+	}
+	u, err := url.Parse(proxyURL)
+	if err != nil || u.Host == "" || strings.Contains(u.Path+u.RawQuery+u.Fragment, "@") {
+		return invalidProxyForLog
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }

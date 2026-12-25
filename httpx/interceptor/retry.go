@@ -1,6 +1,7 @@
 package interceptor
 
 import (
+	"context"
 	stderrors "errors"
 	"fmt"
 	"log/slog"
@@ -42,6 +43,20 @@ func computeBackoff(base, limit time.Duration, attempt int) time.Duration {
 		return limit
 	}
 	return backoff
+}
+
+// causedByContext 判断 err 是否由调用方 ctx 结束引起。
+// 给 retry 与 bodyDecode：这类失败不是网络抖动，两处必须用同一口径，不得归为可重试。
+// 输入 ctx：本次请求的 ctx；err：发送或读体的失败原因。
+// 返回：ctx 已结束且 err 链上有 ctx.Err() 或 context.Cause(ctx) → true。两个都要比：
+// 标准库 HTTP/1 返回的是 cause，HTTP/2 返回的是 ctx.Err()。
+// http.Client.Timeout 的错误链同样含 DeadlineExceeded，但那时 ctx 仍存活，返回 false。
+func causedByContext(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return false
+	}
+	return stderrors.Is(err, ctxErr) || stderrors.Is(err, context.Cause(ctx))
 }
 
 // NewRetryInterceptor 网络层重试：包住 bridge + 终端，每次重试重新构建请求与请求头。
@@ -87,9 +102,8 @@ func (i *retryInterceptor) Intercept(ch *httpx.Chain) (*httpx.Response, error) {
 		lastErr = doErr
 
 		// 调用方 ctx 已结束且本次失败正由它引起：不是网络抖动，不重试、不打 retry 告警，
-		// 原样交还（调用方可 errors.Is 判 Canceled / DeadlineExceeded）。
-		// http.Client.Timeout 的错误链同样含 DeadlineExceeded，但那时 req.Ctx 仍存活，照常重试。
-		if ctxErr := req.Ctx.Err(); ctxErr != nil && stderrors.Is(doErr, ctxErr) {
+		// 原样交还（调用方可 errors.Is 判 Canceled / DeadlineExceeded，或自己给的 cause）。
+		if causedByContext(req.Ctx, doErr) {
 			return nil, &errors.Error{Op: opSendRequest, Err: doErr}
 		}
 

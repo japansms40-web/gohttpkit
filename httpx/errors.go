@@ -200,7 +200,7 @@ func (e *ContentEncodingError) Unwrap() error {
 	return e.Err
 }
 
-// ReadResponseBodyError 读响应体失败且不是可重试网络错。
+// ReadResponseBodyError 读响应体失败且不是可重试网络错；调用方 ctx 在读体时结束也归这里。
 // Encoding 是当时的 ContentEncoding（未压缩时为 EncodingIdentity）。判定请用 errors.As。
 type ReadResponseBodyError struct {
 	// Encoding 当时归一化后的编码，未压缩或未识别时为 EncodingIdentity。
@@ -209,7 +209,7 @@ type ReadResponseBodyError struct {
 	// 保留它是因为 Encoding 已把「未登记的编码」（如 "identity"、"compress"）都收成 EncodingIdentity，
 	// 排障时想知道服务器到底发的哪个未知编码，只能看这里。
 	RawEncoding string
-	// Err io.ReadAll 的非重试错误。
+	// Err 读体的原始错误；调用方 ctx 结束引起的，errors.Is 能认出 Canceled、DeadlineExceeded 或调用方给的 cause。
 	Err error
 }
 
@@ -267,4 +267,20 @@ func (e *TransportError) Unwrap() error {
 		return nil
 	}
 	return e.Err
+}
+
+// tooManyRedirectsError 跟随重定向超过上限；外层是标准库的 *url.Error。
+type tooManyRedirectsError struct {
+	limit int // 次数上限
+}
+
+// Error 实现 error。
+// 输入：接收者可为 nil。
+// 返回：nil → "stopped after redirects <nil>"；否则与标准库默认策略的文案逐字相同，
+// 重试归类与接入方都可能在匹配它，不要改。
+func (e *tooManyRedirectsError) Error() string {
+	if e == nil {
+		return "stopped after redirects <nil>"
+	}
+	return fmt.Sprintf("stopped after %d redirects", e.limit)
 }
