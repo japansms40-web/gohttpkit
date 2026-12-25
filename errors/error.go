@@ -76,13 +76,14 @@ func KindOf(err error) Kind {
 
 // IsKind 判断 err 树上是否有任意一个 *Error 的 Kind 等于 k（含多个 %w、errors.Join 的所有分支）。
 // 输入：err、k 可为 nil（均返回 false）。
-// 返回：按值比较；k 或链上 Kind 的动态类型不可比较时视为不相等，不 panic。
+// 返回：按值比较；k 或链上 Kind 的值不可比较时视为不相等，不 panic。
+// 能否比较要看值而不是类型：带接口字段的结构体类型本身可比较，字段里装了切片时 == 仍会 panic。
 func IsKind(err error, k Kind) bool {
-	if k == nil || !reflect.TypeOf(k).Comparable() {
+	if k == nil || !reflect.ValueOf(k).Comparable() {
 		return false
 	}
 	for e := range chain(err) {
-		if e.Kind != nil && reflect.TypeOf(e.Kind).Comparable() && e.Kind == k {
+		if e.Kind != nil && reflect.ValueOf(e.Kind).Comparable() && e.Kind == k {
 			return true
 		}
 	}

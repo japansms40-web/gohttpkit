@@ -3,6 +3,8 @@ package errors
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -20,18 +22,29 @@ type RetryableError struct {
 
 // Error 用英文短句，便于跨语言接入方 grep 与 errors.Is 对照；次数与两次错误都保留，
 // 因为「重试了几次、最后一次是什么」比「最初为什么失败」更常用来排障。
+// 接收者可为 nil，此时返回 "network error <nil>"。
 func (e *RetryableError) Error() string {
+	if e == nil {
+		return "network error <nil>"
+	}
 	return fmt.Sprintf("network error after %d attempts: %v (last error: %v)",
 		e.Attempts, e.Err, e.LastError)
 }
 
-// Unwrap 返回底层错误，支持 errors.Is 和 errors.As
+// Unwrap 返回底层错误，支持 errors.Is 和 errors.As；接收者为 nil 时返回 nil
 func (e *RetryableError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.Err
 }
 
 // IsRetryableNetworkError 检测是否为可重试的网络错误
-// 融合了两个实现：检查 RetryableError 类型和检查网络错误的关键词
+// 依次看 RetryableError 类型、网络错误的关键词
+// 关键词只跟失败原因的文案比，*url.Error 写进文案的 URL 不参与：URL 是调用方的数据，
+// 路径里碰巧有 geofence（含 eof）、timeout 时，不能把重定向超限这类错误判成可重试，否则 POST 会被重复执行
+// HTTP/2 对端发过 GOAWAY 再断开的错误不算可重试：net/http 只对服务端声明已收到的请求报这个错误，
+// 没收到的那些它自己会换连接重发，再重试一次可能让写请求执行两遍
 func IsRetryableNetworkError(err error) bool {
 	if err == nil {
 		return false
@@ -42,7 +55,27 @@ func IsRetryableNetworkError(err error) bool {
 		return true
 	}
 
-	return matchRetryableKeyword(err.Error())
+	return matchRetryableKeyword(stripErrorURLs(err.Error(), err))
+}
+
+// stripErrorURLs 从 msg 里删去错误树上每个 *url.Error 写进文案的 URL，其余文字原样保留。
+// 输入 msg：整棵错误树的文案；node：当前节点，nil 表示这一支走完了。参数用 any 不用 error，是因为这里要逐个节点
+// 看它本身的类型：errors.As 只给出第一个匹配，多层 url.Error 或 errors.Join 的其它分支会漏掉。
+// 返回：删去 URL 后的文案。只删带引号的转义写法，因为 url.Error 用 %q 写 URL；直接搜原始 URL 在含引号、反斜杠时
+// 找不到，URL 很短时还会误删失败原因里的字。
+func stripErrorURLs(msg string, node any) string {
+	if ue, ok := node.(*url.Error); ok {
+		msg = strings.ReplaceAll(msg, strconv.Quote(ue.URL), "")
+	}
+	switch wrapper := node.(type) {
+	case interface{ Unwrap() error }:
+		return stripErrorURLs(msg, wrapper.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, branch := range wrapper.Unwrap() {
+			msg = stripErrorURLs(msg, branch)
+		}
+	}
+	return msg
 }
 
 // matchRetryableKeyword 在读锁内扫关键词表。单独成函数是为了能用 defer 解锁，
@@ -145,7 +178,8 @@ func (e *HTTPStatusError) Error() string {
 }
 
 // IsHTTPStatus 判断 err 链上是否存在指定状态码的 HTTPStatusError。
+// 链上放的是 nil 指针时没有状态码可比，返回 false。
 func IsHTTPStatus(err error, status int) bool {
 	var se *HTTPStatusError
-	return errors.As(err, &se) && se.StatusCode == status
+	return errors.As(err, &se) && se != nil && se.StatusCode == status
 }

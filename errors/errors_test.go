@@ -1,8 +1,11 @@
 package errors
 
 import (
+	"context"
 	stderrors "errors"
 	"fmt"
+	"io"
+	"net/url"
 	"sync"
 	"testing"
 )
@@ -220,5 +223,123 @@ func TestRegisterRetryableKeywords_重复追加不去重(t *testing.T) {
 	t.Logf("重复追加 %d → %d", before, after)
 	if after != before+2 {
 		t.Fatalf("doc 承诺不去重，应 +2，得到 %d", after-before)
+	}
+}
+
+// TestIsRetryableNetworkError_对端发过GOAWAY不重试 拿到这个错误说明服务端已收到请求，重发可能让写请求执行两遍。
+func TestIsRetryableNetworkError_对端发过GOAWAY不重试(t *testing.T) {
+	const goAway = "http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode="
+	graceful := stderrors.New(goAway + `NO_ERROR, debug=""`)
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"不带错误码", graceful, false},
+		{"外面包着请求地址", &url.Error{Op: "Post", URL: "https://api.example.com/v1", Err: graceful}, false},
+		{"带错误码", stderrors.New(goAway + `PROTOCOL_ERROR, debug=""`), false},
+		{"没发 GOAWAY 直接断开", io.ErrUnexpectedEOF, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRetryableNetworkError(tc.err); got != tc.want {
+				t.Fatalf("得到 %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestIsRetryableNetworkError_URL不参与关键词匹配 URL 是调用方给的数据，里面碰巧出现的关键词不能说明这次失败值得重试；
+// 同时锁住另一半：剔除 URL 之后，真正的网络错误文案照常命中。
+func TestIsRetryableNetworkError_URL不参与关键词匹配(t *testing.T) {
+	const (
+		geofenceURL = "https://api.example.com/v1/geofence"
+		timeoutURL  = "https://api.example.com/session/timeout"
+		quotedURL   = `https://api.example.com/search?q="eof"&path=a\b`
+	)
+	tooManyRedirects := stderrors.New("stopped after 10 redirects")
+	badScheme := stderrors.New("unsupported protocol scheme \"ftp\"")
+	connReset := stderrors.New("read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer")
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"URL 含 geofence，重定向超限——不可重试", &url.Error{Op: "Post", URL: geofenceURL, Err: tooManyRedirects}, false},
+		{"URL 含 timeout，scheme 不支持——不可重试", &url.Error{Op: "Get", URL: timeoutURL, Err: badScheme}, false},
+		{"URL 含引号与反斜杠，文案里是转义后的写法——不可重试", &url.Error{Op: "Get", URL: quotedURL, Err: badScheme}, false},
+		{
+			"两层 url.Error 的 URL 不同——都要剔除",
+			&url.Error{Op: "Get", URL: geofenceURL, Err: &url.Error{Op: "parse", URL: timeoutURL, Err: badScheme}},
+			false,
+		},
+		{
+			"两层 url.Error 中间隔着别的包装——都要剔除",
+			fmt.Errorf("外层: %w", &url.Error{
+				Op: "Get", URL: geofenceURL,
+				Err: &Error{Op: "svc.dial", Err: &url.Error{Op: "parse", URL: quotedURL, Err: badScheme}},
+			}),
+			false,
+		},
+		{
+			"errors.Join 的两个分支各有一个 url.Error——都要剔除",
+			stderrors.Join(
+				&url.Error{Op: "Get", URL: geofenceURL, Err: tooManyRedirects},
+				&url.Error{Op: "Get", URL: timeoutURL, Err: badScheme},
+			),
+			false,
+		},
+		{"URL 含 geofence，连接被重置——仍可重试", &url.Error{Op: "Post", URL: geofenceURL, Err: connReset}, true},
+		{"URL 含 geofence，错误就是 EOF——仍可重试", &url.Error{Op: "Post", URL: geofenceURL, Err: io.EOF}, true},
+		{"URL 不含关键词，ctx 超时——仍可重试", &url.Error{Op: "Get", URL: "https://a.example/", Err: context.DeadlineExceeded}, true},
+		{
+			"内层 url.Error 的原因是 EOF——仍可重试",
+			&url.Error{Op: "Get", URL: geofenceURL, Err: &url.Error{Op: "Get", URL: timeoutURL, Err: io.EOF}},
+			true,
+		},
+		{"URL 为空串，scheme 不支持——不可重试", &url.Error{Op: "Get", URL: "", Err: badScheme}, false},
+		{"没有 url.Error 时文案里的 URL 照旧参与匹配", stderrors.New("fetch " + geofenceURL + " failed"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := IsRetryableNetworkError(tc.err)
+			t.Logf("%v → %v", tc.err, got)
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryableError_nil接收者(t *testing.T) {
+	var e *RetryableError
+	if got := e.Error(); got != "network error <nil>" {
+		t.Fatalf("nil Error() = %q", got)
+	}
+	if got := e.Unwrap(); got != nil {
+		t.Fatalf("nil Unwrap() = %v, want nil", got)
+	}
+	var err error = e
+	if stderrors.Is(err, io.EOF) {
+		t.Fatal("nil 的 RetryableError 没有内层错误，errors.Is 应为 false")
+	}
+}
+
+func TestIsHTTPStatus_链上是nil的HTTPStatusError(t *testing.T) {
+	var se *HTTPStatusError
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"直接是 nil 指针", se},
+		{"nil 指针被包装一层", fmt.Errorf("wrap: %w", se)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if IsHTTPStatus(tc.err, 0) || IsHTTPStatus(tc.err, 500) {
+				t.Fatal("没有状态码可比，应返回 false")
+			}
+		})
 	}
 }

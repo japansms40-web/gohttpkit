@@ -18,6 +18,12 @@ type sliceKind []string
 // Name 实现 Kind。
 func (k sliceKind) Name() string { return fmt.Sprint([]string(k)) }
 
+// anyKind 类型本身可比较、但能不能比较取决于字段里装了什么的 Kind 实现。
+type anyKind struct{ v any }
+
+// Name 实现 Kind。
+func (k anyKind) Name() string { return fmt.Sprint(k.v) }
+
 func TestError_Error各段组合(t *testing.T) {
 	inner := stderrors.New("boom")
 	cases := []struct {
@@ -112,6 +118,29 @@ func TestIsKind(t *testing.T) {
 	bad := &Error{Kind: sliceKind{"a"}}
 	if IsKind(bad, sliceKind{"a"}) {
 		t.Fatal("不可比较的 Kind 应判为 false，且不得 panic")
+	}
+}
+
+func TestIsKind_接口字段按值判断能否比较(t *testing.T) {
+	cases := []struct {
+		name    string
+		inChain Kind
+		target  Kind
+		want    bool
+	}{
+		{"两边都装切片——不相等且不 panic", anyKind{[]int{1}}, anyKind{[]int{1}}, false},
+		{"只有链上装切片——不相等", anyKind{[]int{1}}, anyKind{1}, false},
+		{"只有目标装切片——不相等", anyKind{1}, anyKind{[]int{1}}, false},
+		{"两边装相同的可比较值——相等", anyKind{1}, anyKind{1}, true},
+		{"两边装不同的可比较值——不相等", anyKind{1}, anyKind{2}, false},
+		{"接口字段为空——相等", anyKind{}, anyKind{}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := IsKind(&Error{Kind: c.inChain}, c.target); got != c.want {
+				t.Fatalf("IsKind=%v, want %v", got, c.want)
+			}
+		})
 	}
 }
 
