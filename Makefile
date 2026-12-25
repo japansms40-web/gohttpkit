@@ -5,7 +5,7 @@
 
 BASE_REV ?= HEAD~1
 
-.PHONY: build vet test char race cover cover-pkg cover-html lint lint-new tidy-check examples check ci hooks agents-sync-check governance tools-check check-errors check-test-layout check-pkg-doc check-style check-agents-docs
+.PHONY: build vet test char race cover cover-pkg cover-html fuzz lint lint-new tidy-check examples check ci hooks agents-sync-check governance tools-check check-errors check-test-layout check-pkg-doc check-style check-agents-docs
 
 # 覆盖率门禁（核心库，排除 examples）：低于 MIN_COVERAGE 直接失败。
 # 已达标 98%（补齐 interceptor 角度测试后）；100% 为追求，只许上调、不许下调——
@@ -63,6 +63,22 @@ cover-pkg:
 # 在浏览器里看逐行覆盖情况（排查"这行到底有没有被跑到"）
 cover-html: cover
 	go tool cover -html=coverage.out
+
+# 限时模糊测试：逐个跑全部 FuzzXxx，每个 FUZZTIME。改了解析外部原文的函数后在本地跑；平时的 go test 只重放种子与已存的失败输入。
+# 缩小输入只试 10 次：缺省的 60 秒比 FUZZTIME 还长，长输入会把整段时间耗在缩小上。
+FUZZTIME ?= 30s
+fuzz:
+	@set -eu; ran=0; \
+	pkgs=$$(go list ./...); \
+	for pkg in $$pkgs; do \
+	  names=$$(go test -list '^Fuzz' "$$pkg"); \
+	  for name in $$(printf '%s\n' "$$names" | grep '^Fuzz' || true); do \
+	    echo "$$pkg $$name"; \
+	    go test -run '^$$' -fuzz "^$$name\$$" -fuzztime $(FUZZTIME) -fuzzminimizetime 10x "$$pkg"; \
+	    ran=$$((ran + 1)); \
+	  done; \
+	done; \
+	[ "$$ran" -gt 0 ] || { echo '没有找到任何 Fuzz 用例' >&2; exit 1; }
 
 lint:
 	golangci-lint run --timeout 5m
@@ -125,7 +141,7 @@ agents-sync-check:
 
 # 治理守卫：拦 MIN_COVERAGE 下调、.golangci.yml 放宽、char 用例删改、新增 t.Skip。
 # 对比基线默认 merge-base(HEAD, origin/main)；可用 GOVERNANCE_BASE=<rev> 覆盖。
-# 有意为之时在提交说明写「治理豁免: <理由>」或「行为变更」。规范见 docs/ENGINEERING_GOVERNANCE.md §4。
+# 有意为之时在提交说明写「治理豁免: <理由>」，或在行首写「行为变更: <说明>」（也可单独一行「行为变更」）。规范见 docs/ENGINEERING_GOVERNANCE.md §4。
 governance:
 	@go run -C tools/agentguard . governance
 

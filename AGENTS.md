@@ -81,6 +81,7 @@
 ## 测试与质量门禁
 
 - 先跑覆盖改动的最小测试（具体包 / 具体 `-run`），再按风险扩大范围；离线优先，需要网络的测试自带 `httptest`。
+  这次改动该跑哪些检查用 `gohttpkit-verify` 技能列出来（`.agents/skills`，`.claude/skills` 是它的软链）。
 - 对外行为改动**必须有 characterization 覆盖**（`make char`），或确认等价重构且 char 全绿。
 - **一源一测**：`foo.go` 的全部用例（含 fuzz、内部实现测试）只写在 `foo_test.go`，不开 `_more` / `_fuzz` / `_internal` / `angle_*` 等附加文件；
   声明了函数的源文件必须有 `foo_test.go`（`doc.go`、纯声明文件豁免）。独立存在的只允许 `characterization_test.go`、`helpers_test.go`（夹具）、
@@ -110,7 +111,7 @@
    - 应急可 `--no-verify` 绕过，但**禁止常规使用**；绕过后 CI 仍会拦。
 2. **CI**（服务端，`--no-verify` 绕不过）：`.github/workflows/ci.yml` 跑全量门禁 + 治理守卫 + 密钥扫描 + 提交规范 + 漏洞扫描。独立开发靠「本地钩子 + CI」即完整闭环；想再要「不绿不许合 main」可选配分支保护（approvals=0、不要 code-owner 审核），步骤见 `docs/ENGINEERING_GOVERNANCE.md`。
 
-治理守卫（`make governance`）拦四类改动：`MIN_COVERAGE` 下调或删除、`.golangci.yml` 放宽（关 linter / 加豁免 / 调松阈值 / 删 forbidigo 规则）、`httpx/characterization_test.go` 既有行的删改、新增 `t.Skip` / `b.Skip` / `f.Skip`。确属有意为之时，由**人**在提交说明或 PR 文本里写「治理豁免: <理由>」（放行覆盖率、lint 与 Skip）或「行为变更」（放行 char）；agent 不得自写。
+治理守卫（`make governance`）拦四类改动：`MIN_COVERAGE` 下调或删除、`.golangci.yml` 放宽（关 linter / 加豁免 / 调松阈值 / 删 forbidigo 规则）、`httpx/characterization_test.go` 既有行的删改、新增 `t.Skip` / `b.Skip` / `f.Skip`。确属有意为之时，由**人**在提交说明或 PR 文本里写「治理豁免: <理由>」（放行覆盖率、lint 与 Skip），或在行首写「行为变更: <说明>」、单独一行写「行为变更」（放行 char）；agent 不得自写。
 
 ## AI 代理硬性纪律
 

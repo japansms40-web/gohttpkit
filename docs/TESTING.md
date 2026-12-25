@@ -75,6 +75,7 @@ default:
 ## 5. 工作流（MEASURE → ENUMERATE → CLOSE → VERIFY）
 
 ```bash
+bash .agents/skills/gohttpkit-verify/scripts/suggest-checks.sh   # 这次改动该跑哪些检查，只打印不执行
 make cover                                   # 门禁：核心库总覆盖率 vs MIN_COVERAGE
 make cover-pkg                               # 逐包覆盖率，定位哪个包是短板
 go test -coverprofile=/tmp/c.out ./httpx/interceptor/ && go tool cover -func=/tmp/c.out   # 逐函数看洞
@@ -118,9 +119,10 @@ go test -race -count=1 ./httpx/...           # -race 抓角度 #6，-count=1 绕
 
 - **SHOULD** 解析外部原文的函数（代理 URL、content-encoding、版本标识、header 白名单、Accept-Language 拼装）配 fuzz。
   fuzz 与被测函数写在同一个 `foo_test.go`（CODE_STANDARDS §8，`make check-test-layout` 强制）。
-  范例：`netproxy/proxy_test.go`、`httpx/encoding_test.go`、`versionreg/registry_test.go` 里的 `FuzzXxx`。
+  范例：`netproxy/proxy_test.go`、`httpx/headers_test.go`、`httpx/interceptor/body_decode_test.go`、`versionreg/registry_test.go` 里的 `FuzzXxx`。
 - **MUST** fuzz 发现的崩溃输入会写入 `testdata/fuzz/FuzzXxx/`，**必须提交**，作为永久回归种子（`go test` 默认会跑）。
-- **SHOULD** 本地改到解析逻辑时跑 `go test -fuzz=FuzzXxx -fuzztime=30s ./<包路径>/`（如 `./netproxy/`）；CI 定时（nightly）跑长时 fuzz（待落地）。
+- **SHOULD** 本地改到解析逻辑时跑 `make fuzz`（逐个跑全部 `FuzzXxx`，每个 30 秒，`FUZZTIME=2m` 改时长），
+  或只跑一个：`go test -run '^$' -fuzz '^FuzzXxx$' -fuzztime 30s -fuzzminimizetime 10x ./<包路径>/`；CI 定时（nightly）跑长时 fuzz（待落地）。
 - **SHOULD** 热路径配 `BenchmarkXxx`，带 `b.ReportAllocs()`；对比用 `benchstat`，至少 `-count=6`（见 `CODE_STANDARDS.md` §15）。
 - **MUST NOT** 把 benchmark 数值写成断言（机器差异会让它 flaky）；allocs 必须恒定的场景用 `testing.AllocsPerRun` 断言。
 
@@ -144,5 +146,5 @@ go test -race -count=1 ./httpx/...           # -race 抓角度 #6，-count=1 绕
 - **MUST NOT** 为让新实现通过而修改既有断言、删用例、放宽期望值。先问「是测试错了还是实现错了」：
   实现错 → 改实现；行为确需变化 → 在 PR 写清旧行为 / 新行为 / 影响的调用方，再改测试，并按 `VERSIONING.md` 判断升版本。
 - **MUST** characterization 用例（`httpx/characterization_test.go` 的全部用例，即 `make char` 跑的范围，
-  也是治理守卫保护的范围）的删除或断言变更，提交说明或 PR 标题、正文必须显式标注「行为变更」。
+  也是治理守卫保护的范围）的删除或断言变更，提交说明或 PR 标题、正文必须在行首显式标注「行为变更: 说明」，或单独一行写「行为变更」。
 - **MUST** 修 bug 先写能复现它的失败测试，测试名写明锁的是哪个 bug 的行为。
