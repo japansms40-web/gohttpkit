@@ -15,7 +15,7 @@
 - [ ] 用户可见变化已记入 `CHANGELOG.md` 的 `[Unreleased]`（纯内部重构 / 测试可勾「不适用」）
 - [ ] 未下调 `MIN_COVERAGE`、未新增 lint 豁免；新增 `//nolint` 均指定 linter 并写理由（规范第 14 章）
 - [ ] 新增依赖已说明理由与许可证（规范第 12 章）；无新增则勾此项
-- [ ] 删除或修改 characterization 断言的，已在摘要标注「行为变更」（`docs/TESTING.md` §11）
+- [ ] 删除或修改 characterization 断言的，已在摘要里另起一行、行首标注「行为变更: 说明」（`docs/TESTING.md` §11）
 
 ## AI 参与声明
 

@@ -108,7 +108,8 @@ func (c *styleChecker) checkLockDefer(f *ast.File) {
 // 输入 list：语句列表。
 // 返回：无，违规追加到 c.violations。
 func (c *styleChecker) lockDeferInList(list []ast.Stmt) {
-	for i, st := range list {
+	for i, labeled := range list {
+		st := unlabeled(labeled)
 		recv, lock, ok := lockCall(st)
 		if !ok {
 			continue
@@ -118,6 +119,19 @@ func (c *styleChecker) lockDeferInList(list []ast.Stmt) {
 			continue
 		}
 		c.add(st.Pos(), ruleLockDefer, recv+"."+lock+"() 的下一条语句须是 defer "+recv+"."+unlock+"()（需要提前解锁时把临界区抽成函数或闭包）")
+	}
+}
+
+// unlabeled 剥掉语句外层的标签（可叠多个），取标签后面真正执行的语句。
+// 输入 st：任意语句。
+// 返回：不带标签的语句；本来就没有标签时原样返回。
+func unlabeled(st ast.Stmt) ast.Stmt {
+	for {
+		labeled, ok := st.(*ast.LabeledStmt)
+		if !ok {
+			return st
+		}
+		st = labeled.Stmt
 	}
 }
 
@@ -160,22 +174,8 @@ func (c *styleChecker) checkEventDecl(f *ast.File) {
 	}
 	allowed := make(map[*ast.CallExpr]bool)
 	if path.Base(c.filename) == "events.go" {
-		for _, decl := range f.Decls {
-			gen, ok := decl.(*ast.GenDecl)
-			if !ok || gen.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range gen.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				for _, v := range vs.Values {
-					if call, ok := v.(*ast.CallExpr); ok {
-						allowed[call] = true
-					}
-				}
-			}
+		for _, call := range packageVarCalls(f) {
+			allowed[call] = true
 		}
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
@@ -205,6 +205,56 @@ func importAlias(f *ast.File, importPath, def string) string {
 		return imp.Name.Name
 	}
 	return ""
+}
+
+// packageVarCalls 收集文件里包级 var 声明中直接作为值的调用，按源码顺序。
+// 给 check-errors 的 NewKind 规则与 check-style 的 event-decl 规则：两者都只放行「包级 var 直接赋值」这一种写法。
+// 嵌套在切片、结构体字面量、闭包或其它调用参数里的调用不算，函数体里的 var 也不算。
+// 返回：调用节点；没有时为 nil。
+func packageVarCalls(f *ast.File) []*ast.CallExpr {
+	var calls []*ast.CallExpr
+	for _, decl := range f.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			calls = append(calls, specValueCalls(spec)...)
+		}
+	}
+	return calls
+}
+
+// specValueCalls 取一条声明的等号右侧里本身就是调用的值。
+// 输入 spec：GenDecl 的一条声明；不是 ValueSpec 时没有值可取。
+// 返回：调用节点；没有时为 nil。
+func specValueCalls(spec ast.Spec) []*ast.CallExpr {
+	vs, ok := spec.(*ast.ValueSpec)
+	if !ok {
+		return nil
+	}
+	var calls []*ast.CallExpr
+	for _, v := range vs.Values {
+		if call, ok := v.(*ast.CallExpr); ok {
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+// selectorPackage 取限定标识符 <pkg>.<name> 的包名部分；只看语法，不判断 pkg 是导入的包还是局部变量。
+// 输入 expr：任意表达式；name：要求的成员名。
+// 返回：包名标识符与是否命中；不是 <标识符>.<name> 形式时为 ("", false)。
+func selectorPackage(expr ast.Expr, name string) (string, bool) {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return "", false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	return id.Name, true
 }
 
 // isPkgSel 判断 expr 是否为 <alias>.<name>；alias 为 "." 时（点导入）匹配裸标识符 <name>。

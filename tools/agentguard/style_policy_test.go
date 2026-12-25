@@ -63,6 +63,17 @@ func TestFindStyleViolations_NewEvent只能在events包级var(t *testing.T) {
 	}{
 		{"events.go包级var放行", "pkg/events.go", "package pkg\n" + imp + "var evA = logger.NewEvent(\"a.b\")\n", nil},
 		{"events.go函数体内拦", "pkg/events.go", "package pkg\n" + imp + "func f() { _ = logger.NewEvent(\"a.b\") }\n", []string{"pkg/events.go:3: event-decl："}},
+		{
+			"events.go分组与多值包级var放行", "pkg/events.go",
+			"package pkg\n" + imp + "const n = 1\nvar (\n\tevA = logger.NewEvent(\"a.b\")\n" +
+				"\tevB, evC = logger.NewEvent(\"a.c\"), logger.NewEvent(\"a.d\")\n)\n",
+			nil,
+		},
+		{
+			"events.go切片里嵌套拦", "pkg/events.go",
+			"package pkg\n" + imp + "var evs = []any{logger.NewEvent(\"a.b\")}\n",
+			[]string{"pkg/events.go:3: event-decl："},
+		},
 		{"其它文件包级var拦", "pkg/a.go", "package pkg\n" + imp + "var evA = logger.NewEvent(\"a.b\")\n", []string{"pkg/a.go:3: event-decl："}},
 		{"别名导入同样拦", "pkg/a.go", "package pkg\nimport lg \"github.com/japansms40-web/gohttpkit/logger\"\nvar evA = lg.NewEvent(\"a.b\")\n", []string{"pkg/a.go:3: event-decl："}},
 		{"同名但不是kit的logger不管", "pkg/a.go", "package pkg\nimport \"example.com/logger\"\nvar evA = logger.NewEvent(\"a.b\")\n", nil},
@@ -302,4 +313,23 @@ func TestFindStyleViolations_配置路径先规范化(t *testing.T) {
 func TestFindStyleViolations_行号不受line指令影响(t *testing.T) {
 	src := "package p\nimport \"sync\"\nvar mu sync.Mutex\n//line x.go:100\nfunc f() { mu.Lock() }\n"
 	assertPrefixes(t, styleOf(t, "p.go", src, styleOptions{}), []string{"p.go:5: lock-defer"})
+}
+
+func TestFindStyleViolations_带标签的加锁语句(t *testing.T) {
+	const head = "package p\nimport \"sync\"\nvar mu sync.RWMutex\n"
+	cases := []struct {
+		name, src string
+		want      []string
+	}{
+		{"带标签的 Lock 后没有 defer", "func f() {\nretry:\n\tmu.Lock()\n\tgoto retry\n}\n", []string{"p.go:6: lock-defer：mu.Lock()"}},
+		{"带标签的 RLock 后没有 defer", "func f() {\nretry:\n\tmu.RLock()\n\tgoto retry\n}\n", []string{"p.go:6: lock-defer：mu.RLock()"}},
+		{"多个标签叠在同一条加锁语句", "func f() {\na:\nb:\n\tmu.Lock()\n\tgoto a\n\tgoto b\n}\n", []string{"p.go:7: lock-defer：mu.Lock()"}},
+		{"带标签的加锁紧跟 defer 解锁", "func f() {\nretry:\n\tmu.Lock()\n\tdefer mu.Unlock()\n\tgoto retry\n}\n", nil},
+		{"带标签的其它语句", "func f() {\nloop:\n\tfor {\n\t\tbreak loop\n\t}\n}\n", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assertPrefixes(t, styleOf(t, "p.go", head+c.src, styleOptions{}), c.want)
+		})
+	}
 }

@@ -57,11 +57,11 @@ worktree 里是 `.git/worktrees/<名>/agent-guard/`；之后单次约 40ms）；
 
 | 时机 | 动作 | 拦截 / 执行 |
 |---|---|---|
-| 执行 shell 前 | 拒绝 | `--no-verify` / `git commit -n`；强推（`-f`、`--force-with-lease`、`+refspec`）；删远端引用；推 / 删 / 移动 tag（`-d` / `-f`；新建 tag 放行）；`git reset --hard`；`git clean -f`；改 `core.hooksPath`；`rm -r` 仓库外（系统临时目录除外）/ 仓库根 / `.git` / 根目录通配 |
-| 执行 shell 前 | 拒绝 | agent 在提交说明里自写豁免标记（在 `main` 上直接提交放行：改代码走 worktree，合并、提交、打 tag 在 `main` 上做，见 AGENTS.md） |
-| 读写文件前 | 拒绝 | `.env*`（`.example` / `.sample` / `.template` 除外）、私钥类文件；`.git/` 内部；用 touch / rm / mv 等命令触碰放行标记 |
+| 执行 shell 前 | 拒绝 | `--no-verify` / `git commit -n`；强推（`-f`、`--force-with-lease`、`+refspec`）；删远端引用；推 / 删 / 移动 tag（`-d` / `-f`；新建 tag 放行）；`git reset --hard`；`git clean -f`；改 `core.hooksPath`；`rm -r` 仓库外（系统临时目录除外）/ 仓库根 / `.git`（含嵌套仓库的）/ 根目录通配 |
+| 执行 shell 前 | 拒绝 | agent 在 `git commit` / `git merge` 的说明里（含 `-F` / `--file` 指向的文件）自写有效的「治理豁免: 理由」，只是提到这四个字的放行（在 `main` 上直接提交放行：改代码走 worktree，合并、提交、打 tag 在 `main` 上做，见 AGENTS.md） |
+| 读写文件前 | 拒绝 | `.env*`（`.example` / `.sample` / `.template` 除外）、私钥类文件（公钥 `id_*.pub` 除外）；`.git/` 内部（含嵌套仓库与 worktree 的）；用 touch / rm / mv 等命令触碰放行标记 |
 | 改文件后 | 执行 | `.go` 文件 `gofmt -w` + `go vet` 所在包；改到 Makefile / `.golangci.yml` / 测试文件时跑治理守卫。问题回灌给 agent |
-| 回合结束前 | 执行 | 治理守卫（`--worktree`，对比 merge-base）；有未提交 Go 改动时 `make check`；改到 `tools/agentguard` 时 `make tools-check`。失败要求 agent 继续修，**连续 3 次**仍失败则放行并提示人（防死循环） |
+| 回合结束前 | 执行 | 治理守卫（对比 merge-base；已提交的部分认提交说明里的标记，未提交的不认）；有未提交 Go 改动时 `make check`；改到 `tools/agentguard` 时 `make tools-check`。失败要求 agent 继续修，**连续 3 次**仍失败则放行并提示人（防死循环） |
 
 **不弹确认框**：钩子只有「放行 / 拒绝」两档。门禁基础设施（钩子、CI、lint 配置、守卫自身）agent 可以直接改，
 真正的放宽（下调覆盖率、关 linter、加豁免等）由治理守卫在改后、收尾、pre-push、CI 四处识别。
@@ -75,7 +75,20 @@ worktree 里是 `.git/worktrees/<名>/agent-guard/`；之后单次约 40ms）；
 **首次启用**：Claude Code 打开项目即生效；Cursor 读取 `.cursor/hooks.json` 即生效；Codex 需先信任本项目，再在 `/hooks` 里审核一次。
 三家都需要本机有 `go`（启动器会自动编译守卫）。
 
-> 定位：第 0 层防手滑，不防对抗——shell 解析只处理引号、转义、`&& || ; |` 串联、heredoc 和 `bash -c` 嵌套，变量展开等绕得过去；
+> 定位：第 0 层防手滑，不防对抗——shell 解析只处理引号、转义、续行、注释、`&& || ; |` 串联、控制关键字、
+> `timeout` / `sudo` 等前缀命令、重定向、`cd` / `pushd` / `popd`、heredoc、命令替换（`$(…)` 与反引号，含双引号里的）和 `bash -c` 嵌套。
+> 命令替换里的脚本单独查，外层命令把它当成值未知的参数接着往后查；git 长选项的无歧义缩写（如 `--no-verif`、`--force-w`）与全名同样拦。
+> 已知绕得过去的：变量展开；heredoc 正文、双引号内算术式里的命令替换；`sudo` 等前缀命令的长选项缩写；
+> 含 `case` 语句的命令里，双引号命令替换中的 `case` 分支，以及没加引号的 `$(…)` 之后的选项；
+> `echo` / `printf` 的参数、`jq` 与 `gh --jq` 的过滤器、`grep` / `rg` / `git grep` 的模式、`git ls-files` 的匹配模式与 git 的 `-m` 说明只是文字，
+> 里面的凭据文件名不拦；`echo` / `printf` / `git ls-files` 的输出与 `grep` / `rg` 的模式，经管道进 `xargs`、`sh` / `bash`、`read` 循环、
+> `tar -T -`（`--files-from=-`）、`zip -@`，或写在命令替换里时照查，双引号里的替换结果只用来打印、比较、赋值或作提交说明的除外，
+> `grep` / `rg` 带 `-v` 时的模式是要排除的，也不查；
+> 不查的是：`xargs` 等从 heredoc 读到的文件名、`rsync --files-from=-` 与旧式写法 `tar cfT x -`，以及来自 `cat 清单` 这类看不出内容的；
+> `git commit` / `git merge` 用 `-F` 给的说明文件只读仓库与系统临时目录里的前 1 MiB，`-F -` 与读不到的按放行处理（同一条命令里写出的说明仍会查）；
+> 重定向目标、`--选项=值`、`@文件` 与粘连在短选项后的取值（如 `-F.env`）都按文件查，`--exclude=` 这类排除项除外；
+> 切换目录的目标解析不了时按最严的处理：相对路径的递归删除拒绝，git 规则照常生效。起始目录不在仓库里时，
+> 只查切进仓库之后的 git 命令，以及目标在仓库里的文件读写；
 > 真正不可绕过的是第 2、3 层。钩子出错（如编译失败）时放行，不会把 agent 卡死。
 
 ## 4. 规则 → 强制手段对照表
@@ -97,7 +110,7 @@ worktree 里是 `.git/worktrees/<名>/agent-guard/`；之后单次约 40ms）；
 | 加锁紧跟 defer 解锁（CS §4） | `make check-style` lock-defer：pre-commit（有暂存 Go 文件时）、`make check`、CI test | ✅ |
 | 并发无竞态（CS §4） | pre-push、CI `go test -race` | ✅ |
 | characterization 行为锁定（CS §8） | pre-push、CI `make char` | ✅ |
-| characterization 用例不得删 / 改断言迁就实现（TESTING §11） | 治理守卫：删改 `.agentguard.yml` 指定的 char 用例（本仓库为 `httpx/characterization_test.go` 整文件）既有行须标注「行为变更」 | ✅ |
+| characterization 用例不得删 / 改断言迁就实现（TESTING §11） | 治理守卫：删改 `.agentguard.yml` 指定的 char 用例（本仓库为 `httpx/characterization_test.go` 整文件）既有行须在提交说明或 PR 文本里标注，有效格式是行首的「行为变更: 说明」或单独一行「行为变更」；PR 模板清单行、「不涉及行为变更」这类句中提及不算 | ✅ |
 | go.mod 整洁、无漏洞依赖（CS §12） | pre-commit、CI `tidy -diff`、`govulncheck` | ✅ |
 | 依赖许可证白名单（CS §12） | CI license 检查（`go-licenses check`） | ⬜ |
 | 密钥不入库（AGENTS 安全边界） | pre-commit、CI gitleaks | ✅ |

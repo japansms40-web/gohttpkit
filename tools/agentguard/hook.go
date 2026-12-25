@@ -56,7 +56,7 @@ type hookInput struct {
 // runHook 读 stdin 的钩子 JSON，裁决后按对应 agent 的协议输出。
 // 输入 args：--agent claude|cursor|codex、--event pre-tool|pre-shell|pre-read|post-tool|stop。
 // 返回：进程退出码。Codex 拦截用 2；其余情况 0（裁决写在 stdout JSON 里）；参数错误 1。
-// 不在 git 仓库内时一律放行——本钩子只管本仓。
+// 本钩子只管仓库里的操作：起始目录不在 git 仓库内时，只查切进仓库再执行的 git 命令与目标在仓库里的文件读写。
 func runHook(args []string) int {
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	agent := fs.String("agent", "", "claude|cursor|codex")
@@ -73,6 +73,10 @@ func runHook(args []string) int {
 	}
 	root, err := repoRoot(cwd)
 	if err != nil {
+		h := hookCtx{agent: agentKind(*agent), cwd: cwd}
+		if v := h.evalOutside(hookEvent(*event), in); v.Decision != allow {
+			return h.emitPre(v)
+		}
 		return 0
 	}
 	h := hookCtx{agent: agentKind(*agent), root: root, cwd: cwd,
@@ -97,27 +101,93 @@ func runHook(args []string) int {
 
 type hookCtx struct {
 	agent         agentKind
-	root, cwd     string
+	root, cwd     string // root 为空表示 cwd 不在仓库里
 	allowOverride bool
+}
+
+// evalOutside 裁决起始目录不在仓库里的一次操作。
+// 命令切进仓库之后是否归守卫管，由 workDirs.ownsGit 判断；读写文件按目标的绝对路径判断，见 edit 与 read。
+func (h hookCtx) evalOutside(event hookEvent, in hookInput) verdict {
+	switch event {
+	case eventPreTool:
+		return h.evalTool(in)
+	case eventPreShell:
+		return evalShell(in.Command, h.cwd, h.root)
+	case eventPreRead:
+		return h.read(in.FilePath)
+	default:
+		return allowVerdict
+	}
+}
+
+// edit 裁决写一个文件；起始目录不在仓库里时，目标也不在任何仓库里就放行。
+func (h hookCtx) edit(path string) verdict {
+	if h.root == "" && !pathInRepo(resolvePath(path, h.cwd)) {
+		return allowVerdict
+	}
+	return evalEdit(path, h.cwd, h.root)
+}
+
+// read 裁决读一个文件，归属的判断同 edit。
+func (h hookCtx) read(path string) verdict {
+	if h.root == "" && !pathInRepo(resolvePath(path, h.cwd)) {
+		return allowVerdict
+	}
+	return evalRead(path)
 }
 
 // evalTool 按工具输入的形状裁决：有 command 走 shell（或 Codex 补丁），有文件路径走读 / 写。
 func (h hookCtx) evalTool(in hookInput) verdict {
-	worst := allowVerdict
-	if cmd := commandOf(in.ToolInput); cmd != "" {
-		if isPatch(cmd) {
-			for _, p := range patchPaths(cmd) {
-				worst = stricter(worst, evalEdit(p, h.cwd, h.root))
-			}
-			return worst
-		}
-		return evalShell(cmd, h.cwd, h.root)
+	text, words := commandOf(in.ToolInput)
+	switch {
+	case len(words) > 0:
+		return h.evalWords(words)
+	case text != "":
+		return h.evalCommand(text)
 	}
 	if p := pathOf(in.ToolInput); p != "" {
 		if isReadTool(in.ToolName) {
-			return evalRead(p)
+			return h.read(p)
 		}
-		return evalEdit(p, h.cwd, h.root)
+		return h.edit(p)
+	}
+	return allowVerdict
+}
+
+// evalCommand 裁决一条命令文本：Codex 补丁逐个查涉及的文件，其余按 shell 命令查。
+func (h hookCtx) evalCommand(cmd string) verdict {
+	if !isPatch(cmd) {
+		return evalShell(cmd, h.cwd, h.root)
+	}
+	worst := allowVerdict
+	for _, p := range patchPaths(cmd) {
+		worst = stricter(worst, h.edit(p))
+	}
+	return worst
+}
+
+// evalWords 裁决参数数组形式的命令。
+// 数组本来就是切好的词，不经 shell 解析：撇号、# 与换行都是参数内容，拼回文本再切会吞掉后面的选项，或把提交说明当成命令。
+// 输入 words：非空的参数数组，首项是程序名。
+// 返回：最严格的一条裁决。shell 的 -c / -lc 只查脚本；dash、su 等不在 shell 名单里的程序也用 -c 传脚本，
+// 第三项要另外查一次；数组里的 Codex 补丁按涉及的文件查；整条命令写成一项时按命令文本查。
+func (h hookCtx) evalWords(words []string) verdict {
+	if len(words) == 1 {
+		return h.evalCommand(words[0])
+	}
+	hasScript := len(words) >= 3 && (words[1] == "-c" || words[1] == "-lc")
+	if hasScript && isShellName(words[0]) {
+		return h.evalCommand(words[2])
+	}
+	dirs := workDirs{origin: h.cwd, current: h.cwd}
+	worst := evalSegments(strings.Join(words, " "), []segment{{words: words}}, dirs, h.root)
+	if hasScript {
+		worst = stricter(worst, h.evalCommand(words[2]))
+	}
+	for _, w := range words {
+		if isPatch(w) {
+			worst = stricter(worst, h.evalCommand(w))
+		}
 	}
 	return worst
 }
@@ -137,22 +207,22 @@ func isReadTool(name string) bool {
 	return false
 }
 
-// commandOf 取工具输入里的命令文本；Codex 可能给 ["bash","-lc","..."] 数组。
-func commandOf(ti map[string]any) string {
+// commandOf 取工具输入里的命令。
+// 输入 ti：command 字段是字符串，或 Codex 的参数数组（如 ["bash","-lc","..."]）。
+// 返回：字符串形式放在 text，数组形式放在 words，至多一个非空；没有命令或数组各项都为空时两者都为空。
+func commandOf(ti map[string]any) (text string, words []string) {
 	switch c := ti["command"].(type) {
 	case string:
-		return c
+		return c, nil
 	case []any:
-		parts := make([]string, 0, len(c))
 		for _, x := range c {
-			parts = append(parts, fmt.Sprint(x))
+			words = append(words, fmt.Sprint(x))
 		}
-		if len(parts) >= 3 && (parts[1] == "-c" || parts[1] == "-lc") {
-			return parts[2]
-		}
-		return strings.Join(parts, " ")
 	}
-	return ""
+	if strings.Join(words, "") == "" {
+		return "", nil
+	}
+	return "", words
 }
 
 // pathOf 取工具输入里的目标文件路径（兼容三家不同的字段名）。
@@ -170,8 +240,11 @@ func editedPaths(in hookInput) []string {
 	if in.FilePath != "" {
 		return []string{in.FilePath}
 	}
-	if cmd := commandOf(in.ToolInput); isPatch(cmd) {
-		return patchPaths(cmd)
+	text, words := commandOf(in.ToolInput)
+	for _, cmd := range append(words, text) {
+		if isPatch(cmd) {
+			return patchPaths(cmd)
+		}
 	}
 	if p := pathOf(in.ToolInput); p != "" {
 		return []string{p}
@@ -220,19 +293,15 @@ func (h hookCtx) postEdit(paths []string) string {
 	return strings.Join(problems, "\n")
 }
 
-// stopCheck 是回合收尾检查：治理守卫 + 有 Go 改动时 make check。
+// stopCheck 是回合收尾检查：治理守卫 + 有未提交 Go 改动时 make check。
+// 治理守卫对比的是 merge-base，工作区干净时也要跑：放宽可能已经提交。豁免标记怎么认见 stopViolations。
 // 返回：block 为需要 agent 继续修复的理由；notice 为放弃拦截时给人看的提示。两者至多一个非空。
 func (h hookCtx) stopCheck() (block, notice string) {
 	counter := gitPath(h.root, stopCounterRel)
 	changed := changedPaths(h.root)
-	if len(changed) == 0 {
-		writeCount(counter, 0)
-		return "", ""
-	}
 	var problems []string
-	vs := collectViolations(h.root, resolveBase(h.root, ""), true)
-	if len(vs) > 0 && !h.allowOverride {
-		for _, v := range vs {
+	if !h.allowOverride {
+		for _, v := range stopViolations(h.root) {
 			problems = append(problems, "治理守卫："+v.String())
 		}
 	}
@@ -258,6 +327,29 @@ func (h hookCtx) stopCheck() (block, notice string) {
 	writeCount(counter, n)
 	return fmt.Sprintf("agentguard 收尾检查未通过（第 %d/%d 次）。请修复后再结束；确实无法修复时，停止尝试并如实告诉用户哪些检查失败、原因是什么。\n%s",
 		n, maxStopBlocks, strings.Join(problems, "\n")), ""
+}
+
+// stopViolations 收集回合收尾要拦的治理违规：已提交的部分认提交说明里的标记，未提交的部分不认。
+// 人写进提交说明的标记在推送前就该生效，否则此后每个回合都会被拦；但它只管已提交的内容，
+// agent 不能借它往工作区里再加新的放宽。
+// 输入 root：仓库根。
+// 返回：标记没有放行的违规，加上已被标记放行的那几类里、相对 HEAD 仍存在的违规（即未提交的放宽）。
+func stopViolations(root string) []violation {
+	base := resolveBase(root, "")
+	marks := commitMessages(root, base)
+	vs := collectViolations(root, base, true)
+	blocking := filterOverridden(vs, marks)
+	if len(blocking) == len(vs) {
+		return vs
+	}
+	uncommitted := collectViolations(root, "HEAD", true)
+	unmarked := filterOverridden(uncommitted, marks)
+	for _, v := range uncommitted {
+		if !contains(unmarked, v) {
+			blocking = append(blocking, v)
+		}
+	}
+	return blocking
 }
 
 // emitPre 按 agent 协议输出前置裁决。只有放行 / 拒绝两档，不弹人工确认框。

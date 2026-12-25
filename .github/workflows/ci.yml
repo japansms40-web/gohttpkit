@@ -62,8 +62,11 @@ jobs:
         env:
           # PR 对比目标分支；push 对比推送前的提交（新分支首推为全零，守卫自动跳过）
           GOVERNANCE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          # PR 标题与正文里的「治理豁免: 理由」/「行为变更」同样生效
-          GOVERNANCE_OVERRIDE_TEXT: ${{ github.event.pull_request.title }} ${{ github.event.pull_request.body }}
+          # PR 标题与正文里的「治理豁免: 理由」、行首的「行为变更: 说明」（或单独一行「行为变更」）同样生效；
+          # 标题与正文分行放，正文首行的标记才算在行首
+          GOVERNANCE_OVERRIDE_TEXT: |
+            ${{ github.event.pull_request.title }}
+            ${{ github.event.pull_request.body }}
         run: make governance
 
   lint:

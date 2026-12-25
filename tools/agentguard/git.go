@@ -51,6 +51,27 @@ func repoRoot(dir string) (string, error) {
 	return strings.TrimSpace(out.String()), err
 }
 
+// mayBeRepo 判断 dir 是否可能在 git 仓库里，包括 git 目录内部与裸仓库。
+// 输入 dir：绝对路径。
+// 返回：目录此刻还不存在时（要等前面的命令才建出来）看不出来，按在仓库里处理，返回 true。
+func mayBeRepo(dir string) bool {
+	if !fileExists(dir) {
+		return true
+	}
+	_, err := gitOut(dir, "rev-parse", "--git-dir")
+	return err == nil
+}
+
+// pathInRepo 判断文件是否在某个 git 仓库里，包括 git 目录内部。
+// 输入 p：文件的绝对路径，文件与它的上级目录都可以还不存在，此时从最近的已存在目录判断。
+func pathInRepo(p string) bool {
+	dir := filepath.Dir(p)
+	for !fileExists(dir) && dir != filepath.Dir(dir) {
+		dir = filepath.Dir(dir)
+	}
+	return mayBeRepo(dir)
+}
+
 // envWithout 返回去掉指定变量的环境副本，不修改入参与进程级环境。
 // 输入 env：KEY=VALUE 形式的环境；keys：要去掉的变量名。
 // 返回：过滤后的新切片。

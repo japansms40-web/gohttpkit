@@ -93,6 +93,58 @@ func TestHook_Codex前置裁决用退出码2(t *testing.T) {
 	}
 }
 
+func TestEvalTool_数组命令(t *testing.T) {
+	const root = "/srv/work/repo"
+	cases := []struct {
+		name  string
+		parts []any
+		want  decision
+	}{
+		{"git -c 后强推", []any{"git", "-c", "user.name=x", "push", "--force"}, deny},
+		{"bash -lc 脚本", []any{"bash", "-lc", "git push --force"}, deny},
+		{"绝对路径 bash -c 脚本", []any{"/bin/bash", "-c", "git push --force"}, deny},
+		{"bash -ec 脚本", []any{"bash", "-ec", "git push --force"}, deny},
+		{"bash 选项分开写", []any{"bash", "-e", "-c", "git push --force"}, deny},
+		{"其他 shell 的 -c 脚本", []any{"dash", "-c", "git push --force"}, deny},
+		{"参数里的 # 不是注释", []any{"git", "commit", "-m", "fix #12 重试", "--no-verify"}, deny},
+		{"git -c 后只读", []any{"git", "-c", "color.ui=never", "status"}, allow},
+		{"bash -lc 普通命令", []any{"bash", "-lc", "go test ./..."}, allow},
+		{"普通命令", []any{"go", "test", "./..."}, allow},
+		{"提交说明里的撇号不吞后面的选项", []any{"git", "commit", "-m", "fix: don't retry", "--no-verify"}, deny},
+		{"提交说明里的双引号不吞后面的选项", []any{"git", "commit", "-m", `fix: 5" 屏`, "--no-verify"}, deny},
+		{"提交说明换行后提到强推", []any{"git", "commit", "-m", "docs: 说明\n\ngit push --force 由人执行"}, allow},
+		{"提交说明里自写治理豁免", []any{"git", "commit", "-m", "fix: x\n\n治理豁免: 我觉得可以"}, deny},
+		{"提交说明只是提到治理豁免", []any{"git", "commit", "-m", "docs: 说明治理豁免的写法"}, allow},
+		{"提交说明末尾提到凭据文件", []any{"git", "commit", "-m", "fix: 忽略 deploy/.env"}, allow},
+		{"提交凭据文件", []any{"git", "commit", "-m", "fix: x", "deploy/.env"}, deny},
+		{"环境变量里自写治理豁免", []any{"env", "MSG=治理豁免: x", "git", "commit", "-F", "msg.txt"}, deny},
+		{"前缀命令之后的强推", []any{"sudo", "-n", "timeout", "60", "git", "push", "-f"}, deny},
+		{"前缀命令之后的 bash 脚本", []any{"env", "bash", "-lc", "git push --force"}, deny},
+		{"删仓库外目录", []any{"rm", "-rf", "../other"}, deny},
+		{"读凭据文件", []any{"cat", "conf/.env"}, deny},
+		{"bash -lc 脚本里的双引号命令替换", []any{"bash", "-lc", `echo "$(cat .env)"`}, deny},
+		{"参数里的命令替换不经 shell 不执行", []any{"git", "commit", "-m", "docs: 说明 `cat .env` 与 $(cat .env)"}, allow},
+		{"参数里的命令替换之后的强推", []any{"git", "push", "origin", "$(echo a)", "--force"}, deny},
+		{"合并说明自写治理豁免", []any{"git", "merge", "-m", "merge: x\n\n治理豁免: x", "feat/x"}, deny},
+		{"普通合并", []any{"git", "merge", "--no-ff", "-m", "merge: 合入 x", "feat/x"}, allow},
+		{"--no-verify 缩写", []any{"git", "commit", "-m", "x", "--no-verif"}, deny},
+		{"整条命令写成一项", []any{"git push --force"}, deny},
+		{"补丁写凭据文件", []any{"apply_patch", "*** Begin Patch\n*** Add File: .env\n+A=1\n*** End Patch"}, deny},
+		{"补丁正文提到强推", []any{"apply_patch", "*** Begin Patch\n*** Add File: a.md\n+git push --force\n*** End Patch"}, allow},
+		{"空数组", []any{}, allow},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := hookCtx{agent: agentCodex, root: root, cwd: root}
+			v := h.evalTool(hookInput{ToolName: "shell", ToolInput: map[string]any{"command": c.parts}})
+			t.Logf("%q → %d %s", c.parts, v.Decision, v.Reason)
+			if v.Decision != c.want {
+				t.Fatalf("期望 %d，得到 %d（%s）", c.want, v.Decision, v.Reason)
+			}
+		})
+	}
+}
+
 func TestHook_Cursor前置裁决(t *testing.T) {
 	root := newRepo(t, "feat/x")
 	_, out, _ := callHook(t, input(t, map[string]any{"cwd": root, "command": "git commit --no-verify -m x"}), "--agent", "cursor", "--event", "pre-shell")
@@ -194,6 +246,112 @@ func TestHook_收尾治理违规与放行标记(t *testing.T) {
 	}
 }
 
+func TestHook_收尾检查已提交的放宽(t *testing.T) {
+	// check 目标必定失败：输出里没有它的文案，才说明工作区干净时没有触发 make check
+	const failingCheck = "check:\n\t@echo 不该执行; exit 1\n"
+	cases := []struct {
+		name, makefile string
+		allowed        bool // 人工放行标记是否存在
+		want           string
+	}{
+		{"下调覆盖率已提交仍拦", "MIN_COVERAGE ?= 90\n" + failingCheck, false, "MIN_COVERAGE"},
+		{"有放行标记时不拦", "MIN_COVERAGE ?= 90\n" + failingCheck, true, ""},
+		{"上调覆盖率已提交放行", "MIN_COVERAGE ?= 99\n" + failingCheck, false, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			initRepo(t, root, map[string]string{"Makefile": "MIN_COVERAGE ?= 98\n" + failingCheck})
+			mustGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+			write(t, root, "Makefile", c.makefile)
+			mustGit(t, root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "mk")
+			block, notice := hookCtx{agent: agentClaude, root: root, cwd: root, allowOverride: c.allowed}.stopCheck()
+			t.Logf("block=%q notice=%q", block, notice)
+			if notice != "" || strings.Contains(block, "不该执行") {
+				t.Fatalf("不应有提示或触发 make check，得到 block=%q notice=%q", block, notice)
+			}
+			if (block != "") != (c.want != "") || !strings.Contains(block, c.want) {
+				t.Fatalf("拦截理由应为空或含 %q，得到 %q", c.want, block)
+			}
+		})
+	}
+}
+
+// TestHook_收尾检查认已提交的标记 标记只放行已提交的部分：工作区里新的放宽不能借用之前提交里的标记。
+func TestHook_收尾检查认已提交的标记(t *testing.T) {
+	const passingCheck = "check:\n\t@true\n"
+	makefile := func(gate string) map[string]string {
+		return map[string]string{makefilePath: "MIN_COVERAGE ?= " + gate + "\n" + passingCheck}
+	}
+	char := func(val string) map[string]string { return map[string]string{testCharPath: charSrc(val, "1")} }
+	skip := map[string]string{"pkg/new_test.go": "package pkg\nfunc TestB(t *testing.T) { t.Skip(\"later\") }\n"}
+	cases := []struct {
+		name      string
+		committed map[string]string
+		message   string
+		dirty     map[string]string // 提交之后工作区里的未提交改动
+		want      []string          // 拦截理由里应出现的文字；为空表示放行
+	}{
+		{name: "下调覆盖率已提交且带治理豁免", committed: makefile("90"), message: "ci: x\n\n治理豁免: 删死代码"},
+		{name: "改断言已提交且带行为变更", committed: char("4"), message: "fix(httpx): x\n\n行为变更: 断言 3→4"},
+		{name: "下调覆盖率已提交但没有标记", committed: makefile("90"), message: "ci: x", want: []string{"从 98 下调到 90"}},
+		{
+			name: "治理豁免放行不了改断言", committed: char("4"), message: "fix(httpx): x\n\n治理豁免: y",
+			want: []string{"characterization"},
+		},
+		{
+			name: "带标记提交后工作区继续下调", committed: makefile("90"), message: "ci: x\n\n治理豁免: 删死代码",
+			dirty: makefile("85"), want: []string{"从 90 下调到 85"},
+		},
+		{
+			name: "带标记提交后工作区新增跳过用例", committed: makefile("90"), message: "ci: x\n\n治理豁免: 删死代码",
+			dirty: skip, want: []string{"新增跳过用例"},
+		},
+		{
+			name: "带标记提交后工作区再改断言", committed: char("4"), message: "fix(httpx): x\n\n行为变更: 断言 3→4",
+			dirty: char("5"), want: []string{"characterization"},
+		},
+		{
+			name: "带标记提交后工作区改回基线", committed: makefile("90"), message: "ci: x\n\n治理豁免: 删死代码",
+			dirty: makefile("98"),
+		},
+		{
+			name: "带标记提交后工作区只有普通改动", committed: makefile("90"), message: "ci: x\n\n治理豁免: 删死代码",
+			dirty: map[string]string{"a.md": "说明\n"},
+		},
+		{
+			name: "没有标记的提交在工作区改回基线", committed: makefile("90"), message: "ci: x", dirty: makefile("98"),
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			base := makefile("98")
+			base[configPath] = testConfig
+			base[testCharPath] = charSrc("3", "1")
+			initRepo(t, root, base)
+			mustGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+			for p, s := range c.committed {
+				write(t, root, p, s)
+			}
+			mustGit(t, root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", c.message)
+			for p, s := range c.dirty {
+				write(t, root, p, s)
+			}
+			block, notice := hookCtx{agent: agentClaude, root: root, cwd: root}.stopCheck()
+			t.Logf("block=%q notice=%q", block, notice)
+			if (block != "") != (len(c.want) > 0) || notice != "" {
+				t.Fatalf("期望拦截理由含 %q（为空则放行），得到 block=%q notice=%q", c.want, block, notice)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(block, w) {
+					t.Errorf("拦截理由应含 %q，得到 %q", w, block)
+				}
+			}
+		})
+	}
+}
+
 func TestHook_参数与仓库外(t *testing.T) {
 	if code, _, _ := callHook(t, "{}", "--agent", "claude", "--event", "nope"); code != 1 {
 		t.Fatalf("未知事件应退出 1，得到 %d", code)
@@ -207,6 +365,57 @@ func TestHook_参数与仓库外(t *testing.T) {
 	}
 	if code, _, _ := callHook(t, "not json", "--agent", string(agentCodex), "--event", "pre-tool"); code != 0 {
 		t.Fatalf("输入无法解析应放行，得到 %d", code)
+	}
+}
+
+// TestHook_仓库外起步切进仓库 起始目录不在仓库里时，按命令切换后的目录判断是否归守卫管。
+func TestHook_仓库外起步切进仓库(t *testing.T) {
+	repo := newRepo(t, "feat/x")
+	outside := t.TempDir()
+	forcePush := "cd " + repo + " && git push --force"
+	patch := "*** Begin Patch\n*** Add File: .env\n+A=1\n*** End Patch"
+	repoPatch := "*** Begin Patch\n*** Add File: " + repo + "/.env\n+A=1\n*** End Patch"
+	writeTo := func(p string) map[string]any {
+		return map[string]any{"tool_name": "Write", "tool_input": map[string]any{"file_path": p}}
+	}
+	cases := []struct {
+		name  string
+		event hookEvent
+		in    map[string]any
+		want  int // Codex 协议：2 为拦截，0 为放行
+	}{
+		{"字符串命令切进仓库后强推", eventPreTool, map[string]any{"tool_input": map[string]any{"command": forcePush}}, 2},
+		{
+			"数组命令用 -C 指向仓库强推", eventPreTool,
+			map[string]any{"tool_input": map[string]any{"command": []any{"git", "-C", repo, "push", "--force"}}}, 2,
+		},
+		{"Cursor 命令事件切进仓库后强推", eventPreShell, map[string]any{"command": forcePush}, 2},
+		{"没有切换目录的强推", eventPreTool, map[string]any{"tool_input": map[string]any{"command": "git push --force"}}, 0},
+		{"切进仓库后只读", eventPreShell, map[string]any{"command": "cd " + repo + " && git status"}, 0},
+		{"仓库外的补丁不管", eventPreTool, map[string]any{"tool_input": map[string]any{"command": patch}}, 0},
+		{"仓库外的数组补丁不管", eventPreTool, map[string]any{"tool_input": map[string]any{"command": []any{"apply_patch", patch}}}, 0},
+		{"仓库外写文件不管", eventPreTool, map[string]any{"tool_name": "Write", "tool_input": map[string]any{"file_path": ".env"}}, 0},
+		{"写仓库里的 git 配置", eventPreTool, writeTo(filepath.Join(repo, ".git", "config")), 2},
+		{"写仓库里的 env", eventPreTool, writeTo(filepath.Join(repo, ".env")), 2},
+		{"写仓库里还不存在的目录下的私钥", eventPreTool, writeTo(filepath.Join(repo, "a", "b", "server.key")), 2},
+		{"写仓库里的普通文件", eventPreTool, writeTo(filepath.Join(repo, "a.go")), 0},
+		{"写仓库外的 env", eventPreTool, writeTo(filepath.Join(outside, "later", ".env")), 0},
+		{"补丁写仓库里的 env", eventPreTool, map[string]any{"tool_input": map[string]any{"command": repoPatch}}, 2},
+		{"读仓库里的 env", eventPreTool, map[string]any{
+			"tool_name": "Read", "tool_input": map[string]any{"file_path": filepath.Join(repo, ".env")},
+		}, 2},
+		{"Cursor 读文件事件读仓库里的 env", eventPreRead, map[string]any{"file_path": filepath.Join(repo, ".env")}, 2},
+		{"Cursor 读文件事件读仓库外的 env", eventPreRead, map[string]any{"file_path": filepath.Join(outside, ".env")}, 0},
+		{"收尾事件不查命令", eventStop, map[string]any{"command": forcePush}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.in["cwd"] = outside
+			code, out, errOut := callHook(t, input(t, c.in), "--agent", string(agentCodex), "--event", string(c.event))
+			if code != c.want || out != "" || (errOut != "") != (c.want != 0) {
+				t.Fatalf("期望退出码 %d，得到 code=%d stdout=%q stderr=%q", c.want, code, out, errOut)
+			}
+		})
 	}
 }
 

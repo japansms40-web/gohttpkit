@@ -21,8 +21,21 @@ func TestEvalEdit_凭据与git内部拒绝其余放行(t *testing.T) {
 		{"git 目录本身", ".git", root, true, ".git"},
 		{"git 内部文件", ".git/hooks/pre-commit", root, true, ".git"},
 		{"相对 cwd 解析进 git 内部", "../.git/config", filepath.Join(root, "sub"), true, ".git"},
+		{"嵌套仓库的 git 配置", "vendor/x/.git/config", root, true, ".git"},
+		{"worktree 目录里的 .git 文件", ".worktrees/x/.git", root, true, ".git"},
+		{"相对 cwd 解析进嵌套 .git", ".git/hooks/pre-push", filepath.Join(root, "vendor/x"), true, ".git"},
+		{"嵌套目录里的 .gitignore", "vendor/x/.gitignore", root, false, ""},
+		{"嵌套目录名以 .git 结尾", "vendor/x.git/notes.md", root, false, ""},
+		{"公钥", "deploy/id_ed25519.pub", root, false, ""},
 		{"仓库外普通文件放行", "/tmp/elsewhere/x.go", root, false, ""},
 		{"名字像 git 的普通目录", ".github/workflows/ci.yml", root, false, ""},
+		{"worktree 中写主仓 git 目录下的放行标记", "/srv/main/.git/worktrees/x/agent-guard-allow", root, true, "放行标记"},
+		{"仓库外同名放行标记", "/srv/gitdir/agent-guard-allow", root, true, "放行标记"},
+		{"worktree 中改主仓 git 配置", "/srv/main/.git/config", root, true, ".git"},
+		{"相对路径指到仓库外的 git 目录", "../main/.git/hooks/pre-push", root, true, ".git"},
+		{"仓库外的 .gitignore", "/srv/main/.gitignore", root, false, ""},
+		{"仓库外的 .github", "/srv/main/.github/workflows/ci.yml", root, false, ""},
+		{"仓库外名字以 .git 结尾的目录", "/srv/mirror.git/notes.md", root, false, ""},
 	}
 	for _, c := range cases {
 		v := evalEdit(c.path, c.cwd, root)

@@ -22,7 +22,7 @@ type overrideKind string
 const (
 	// overrideGovernance：「治理豁免: <理由>」，放行覆盖率下调、lint 放宽、新增 t.Skip。
 	overrideGovernance overrideKind = "治理豁免"
-	// overrideBehavior：「行为变更」，放行 characterization 断言的删改。
+	// overrideBehavior：「行为变更: <说明>」或单独一行「行为变更」，放行 characterization 断言的删改。
 	overrideBehavior overrideKind = "行为变更"
 )
 
@@ -55,18 +55,28 @@ func (v violation) String() string {
 }
 
 var (
-	coverageGateRe = regexp.MustCompile(`(?m)^(MIN_[A-Z_]*COVERAGE)[ \t]*\?=[ \t]*([^\s#]+)[ \t\r]*(?:#.*)?$`)
+	// coverageGateRe 匹配覆盖率门禁的一条赋值：变量名、赋值符（?= = := ::= :::=）、取值。
+	// 行首只许空格：制表符开头的是配方行，里面的 MIN_COVERAGE=50 是传给命令的 shell 变量。
+	coverageGateRe = regexp.MustCompile(
+		`(?m)^ *(?:(?:override|export|private)[ \t]+)*(MIN_[A-Z_]*COVERAGE)[ \t]*(\?|:{0,3})=([^#\n]*)`)
 	// coverageNumberRe 只认严格十进制数，避免 9_9 / inf / 十六进制浮点被 ParseFloat 接受而与 Makefile awk 的 m+0 比较不一致。
 	coverageNumberRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
-	skipCallRe       = regexp.MustCompile(`\b[tbf]\.Skip(f|Now)?\(`)
-	govOverrideRe    = regexp.MustCompile(`治理豁免\s*[:：]\s*\S+`)
-	hunkRe           = regexp.MustCompile(`^@@ -([0-9]+)(?:,[0-9]+)? \+`)
+	skipCallRe       = regexp.MustCompile(`\b(?:[tbf]|tb)\.Skip(f|Now)?\(`)
+	// govOverrideRe 冒号两侧只许空格与制表符：理由留空时，不能把下一段文字当成理由。
+	govOverrideRe = regexp.MustCompile(`治理豁免[ \t]*[:：][ \t]*\S+`)
+	// behOverrideRe 只认行首的标记，后面是冒号或行尾：否定说法（「不涉及行为变更」「并非行为变更：…」）与 PR 模板的清单行都含这四个字，
+	// 逐个排除否定词总会漏，所以不看句中的。标记前面只许有空白、一个列表符、提交标题的「类型(范围): 」前缀；
+	// 标记可以加粗或带直角引号，这是 Markdown 正文与本仓文档里的写法。
+	// 行尾容许 \r：GitHub 网页提交的 PR 正文用 CRLF 换行。
+	behOverrideRe = regexp.MustCompile(`(?m)^[ \t]*(?:(?:[-*+]|[0-9]+\.)[ \t]+)?(?:[a-z]+(?:\([^()\n]*\))?!?:[ \t]*)?` +
+		`(?:\*\*|「)?行为变更(?:\*\*|」)?(?:[ \t]*[:：]|[ \t\r]*$)`)
+	hunkRe = regexp.MustCompile(`^@@ -([0-9]+)(?:,[0-9]+)? \+`)
 )
 
 // runGovernance 执行治理检查并打印结果。
 // 输入 args：--base REV（对比基线，默认 $GOVERNANCE_BASE → merge-base(HEAD, origin/HEAD) →
 // merge-base(HEAD, origin/<main_branch>) → merge-base(HEAD, origin/main) → HEAD）；
-// --worktree（agent 收尾模式：只认工作区，不读提交说明里的豁免标记）。
+// --worktree（忽略提交说明里的豁免标记，并检查未跟踪的测试文件；agent 收尾怎么认标记见 stopViolations）。
 // 返回：0 通过；1 有未放行的违规或运行错误。
 func runGovernance(args []string) int {
 	fs := flag.NewFlagSet("governance", flag.ContinueOnError)
@@ -87,9 +97,7 @@ func runGovernance(args []string) int {
 	}
 	overrideText := os.Getenv("GOVERNANCE_OVERRIDE_TEXT")
 	if !*worktree {
-		if msgs, err := gitRaw(root, "log", "--format=%B", rev+"..HEAD"); err == nil {
-			overrideText += "\n" + msgs
-		}
+		overrideText += "\n" + commitMessages(root, rev)
 	}
 	vs := collectViolations(root, rev, *worktree)
 	blocking := filterOverridden(vs, overrideText)
@@ -106,6 +114,16 @@ func runGovernance(args []string) int {
 	}
 	fmt.Printf("governance 通过 ✓（基线 %s）\n", short(rev))
 	return 0
+}
+
+// commitMessages 取 base 之后各提交的说明，豁免标记从这里认；pre-push、CI 与 agent 收尾共用。
+// 返回：各提交说明首尾相接的文本；取不到时为空串，等于没有标记，违规照常拦。
+func commitMessages(root, base string) string {
+	msgs, err := gitRaw(root, "log", "--format=%B", base+"..HEAD")
+	if err != nil {
+		return ""
+	}
+	return msgs
 }
 
 // resolveBase 决定对比基线。
@@ -173,13 +191,20 @@ func collectViolations(root, base string, worktree bool) []violation {
 	return vs
 }
 
+// untrackedSkipViolations 检查未跟踪的测试文件里的 Skip 调用；这些文件不进 git diff，整份内容都算新增。
+// 列文件用 -z：默认输出会把含非 ASCII 字符的文件名转义并加引号，按那个名字读不到文件。
+// 输入 root：仓库根。
+// 返回：每处 Skip 调用一条违规；列不出文件时不检查。
 func untrackedSkipViolations(root string) []violation {
-	list, err := gitOut(root, "ls-files", "--others", "--exclude-standard", "--", testGlob, selfExclude)
-	if err != nil || list == "" {
+	list, err := gitRaw(root, "ls-files", "--others", "--exclude-standard", "-z", "--", testGlob, selfExclude)
+	if err != nil {
 		return nil
 	}
 	var lines []string
-	for f := range strings.SplitSeq(list, "\n") {
+	for f := range strings.SplitSeq(list, "\x00") {
+		if f == "" {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(root, f))
 		if err != nil {
 			continue
@@ -189,48 +214,73 @@ func untrackedSkipViolations(root string) []violation {
 	return skipViolations(lines)
 }
 
+// coverageGate 是一个覆盖率门禁在 Makefile 里的取值。
+type coverageGate struct {
+	low    float64 // 各处赋值里最低的数字；一个数字都没有时为 +Inf
+	opaque bool    // 有赋值不是严格十进制数（如 $(X)、9_9、inf 或空值）
+}
+
 // compareCoverage 检查 Makefile 里每个覆盖率门禁（MIN_COVERAGE、MIN_PKG_COVERAGE 等 MIN_*COVERAGE）是否被下调或删除。
+// 同一变量有多处赋值时比最低的一处：条件块、override 都可能让低的那处生效。
 // 输入 old / cur：基线与工作区的 Makefile 全文。
-// 返回：按变量名排序的违规；基线里没有的门禁不检查（新增门禁随便设），基线里本就不是数字的也不检查。
-// 盲区：`:=` 和 `=` 赋值不在守卫范围内，与旧实现一致。
+// 返回：按变量名排序的违规；基线里没有的门禁不检查（新增门禁随便设），基线里没有数字的也不检查。
+// 盲区：include 进来的文件、目标专属变量（cover: MIN_COVERAGE = 50）与命令行传值不在守卫范围内。
 // 例：MIN_PKG_COVERAGE 99 → 98 → 一条 coverage 违规「MIN_PKG_COVERAGE 从 99 下调到 98（只许上调）」。
 func compareCoverage(old, cur string) []violation {
 	o, c := parseCoverageGates(old), parseCoverageGates(cur)
 	var vs []violation
 	for _, name := range slices.Sorted(maps.Keys(o)) {
-		ov := o[name]
-		if math.IsNaN(ov) {
+		og := o[name]
+		if math.IsInf(og.low, 1) {
 			continue
 		}
-		cv, ok := c[name]
+		cg, ok := c[name]
 		switch {
-		case !ok || math.IsNaN(cv):
+		case !ok || math.IsInf(cg.low, 1) || (cg.opaque && !og.opaque):
 			vs = append(vs, violation{ruleCoverage, "Makefile 里的 " + name + " 被删除或改成非数字", overrideGovernance})
-		case cv < ov:
-			vs = append(vs, violation{ruleCoverage, fmt.Sprintf("%s 从 %g 下调到 %g（只许上调）", name, ov, cv), overrideGovernance})
+		case cg.low < og.low:
+			detail := fmt.Sprintf("%s 从 %g 下调到 %g（只许上调）", name, og.low, cg.low)
+			vs = append(vs, violation{ruleCoverage, detail, overrideGovernance})
 		}
 	}
 	return vs
 }
 
-// parseCoverageGates 取 Makefile 里全部 `MIN_*COVERAGE ?= <值>` 门禁。
+// parseCoverageGates 取 Makefile 里全部 MIN_*COVERAGE 门禁，含带 override / export 前缀的赋值；注释行不算。
 // 输入 makefile：Makefile 全文。
-// 返回：变量名 → 数值；同名多次出现只取第一处（Make 的 ?= 语义）；值不是严格十进制数（如 $(X)、9_9、inf）记为 NaN，由调用方按「改成非数字」处理。
-func parseCoverageGates(makefile string) map[string]float64 {
-	gates := make(map[string]float64)
+// 返回：变量名 → 取值。?= 只在变量还没有值时生效，所以只取第一处；其余赋值符会盖过前面的值，逐处都算。
+func parseCoverageGates(makefile string) map[string]coverageGate {
+	gates := make(map[string]coverageGate)
+	defaulted := make(map[string]bool) // 已出现过 ?= 的变量
 	for _, m := range coverageGateRe.FindAllStringSubmatch(makefile, -1) {
-		if _, seen := gates[m[1]]; seen {
+		name, isDefault := m[1], m[2] == "?"
+		if isDefault && defaulted[name] {
 			continue
 		}
-		f := math.NaN()
-		if coverageNumberRe.MatchString(m[2]) {
-			if v, err := strconv.ParseFloat(m[2], 64); err == nil {
-				f = v
-			}
+		defaulted[name] = defaulted[name] || isDefault
+		gate, seen := gates[name]
+		if !seen {
+			gate.low = math.Inf(1)
 		}
-		gates[m[1]] = f
+		if f, ok := parseGateValue(m[3]); ok {
+			gate.low = min(gate.low, f)
+		} else {
+			gate.opaque = true
+		}
+		gates[name] = gate
 	}
 	return gates
+}
+
+// parseGateValue 把门禁取值读成数字。
+// 返回：数值与是否是严格十进制数。
+func parseGateValue(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if !coverageNumberRe.MatchString(s) {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	return f, err == nil
 }
 
 // charViolations 检查 characterization 用例里既有行的删改。
@@ -338,7 +388,7 @@ func addedLines(diff string) []string {
 	return out
 }
 
-// skipViolations 对每条新增的 t.Skip / b.Skip / f.Skip 调用报一条违规。
+// skipViolations 对每条新增的 t.Skip / b.Skip / f.Skip / tb.Skip 调用报一条违规；tb 是辅助函数里 testing.TB 的惯用名。
 func skipViolations(lines []string) []violation {
 	var vs []violation
 	for _, l := range lines {
@@ -351,11 +401,11 @@ func skipViolations(lines []string) []violation {
 }
 
 // filterOverridden 去掉被提交说明 / PR 文本里的标记放行的违规。
-// 输入 text：可能含「治理豁免: 理由」或「行为变更」的文本。
-// 返回：仍需拦截的违规。「治理豁免」必须带非空理由才生效。
+// 输入 text：可能含「治理豁免: 理由」「行为变更: 说明」或单独一行「行为变更」的文本。
+// 返回：仍需拦截的违规。「治理豁免」必须在同一行带非空理由才生效；「行为变更」只认行首，允许的写法见 behOverrideRe。
 func filterOverridden(vs []violation, text string) []violation {
 	gov := govOverrideRe.MatchString(text)
-	beh := strings.Contains(text, string(overrideBehavior))
+	beh := behOverrideRe.MatchString(text)
 	var out []violation
 	for _, v := range vs {
 		switch v.Override {

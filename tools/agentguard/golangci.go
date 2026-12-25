@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -31,6 +32,21 @@ var boolRules = []boolTightness{
 	{[]string{"issues", "new"}, false},
 }
 
+// dedicatedSettings 是 linters.settings 下已有专门放宽规则的设置项（numericRules、boolRules 与 compareLinterSets），写成「linter.设置项」。
+// 只登记到设置项，不登记整个 linter：同一个 linter 的其余设置（如 gosec 的 includes）没有专门规则，漏掉就没人查。
+// 加专门规则时同步登记到这里，否则同一处放宽会报两条。
+var dedicatedSettings = map[string]bool{
+	"gocyclo.min-complexity":         true,
+	"goconst.min-occurrences":        true,
+	"goconst.min-len":                true,
+	"goconst.ignore-calls":           true,
+	"nolintlint.require-specific":    true,
+	"nolintlint.require-explanation": true,
+	"nolintlint.allow-unused":        true,
+	"forbidigo.forbid":               true,
+	"gosec.excludes":                 true,
+}
+
 // compareGolangci 找出 .golangci.yml 相对基线的放宽：关 linter、加豁免、调松阈值。
 // 输入 old / cur：基线与当前的 YAML 全文。
 // 返回：违规列表；基线无法解析或不是 map 时不检查（无从对比），当前无法解析报一条违规。
@@ -42,7 +58,7 @@ func compareGolangci(old, cur string) []violation {
 	if err := yaml.Unmarshal([]byte(cur), &c); err != nil {
 		return []violation{{ruleGolangci, ".golangci.yml 无法解析：" + err.Error(), overrideGovernance}}
 	}
-	return append(compareLinterSets(o, c), compareThresholds(o, c)...)
+	return slices.Concat(compareLinterSets(o, c), compareThresholds(o, c), compareOtherSettings(o, c))
 }
 
 // compareLinterSets 比较 linter 开关、豁免与禁用 / 排除列表：基线有而当前没有（或反之）即放宽。
@@ -102,6 +118,32 @@ func compareThresholds(o, c map[string]any) []violation {
 		}
 	}
 	return vs
+}
+
+// compareOtherSettings 比较没有专门规则的 linter 设置：新增或变更一项报一条。
+// 各项设置含义不同，这里不判断是放宽还是收紧，由人确认后写豁免；只删掉设置项不报。
+// 输入 o / c：基线与当前的配置。
+// 返回：违规列表；没有新增或变更时为 nil。
+func compareOtherSettings(o, c map[string]any) []violation {
+	var vs []violation
+	for _, s := range minus(otherSettings(c), otherSettings(o)) {
+		detail := "linter 设置新增 / 变更：linters.settings." + s
+		vs = append(vs, violation{ruleGolangci, detail, overrideGovernance})
+	}
+	return vs
+}
+
+// otherSettings 取 linters.settings 下除 dedicatedSettings 以外的设置。
+// 输入 m：整份配置。
+// 返回：flatten 形式的「linter.设置项=值」列表；没有设置段时为 nil。
+func otherSettings(m map[string]any) []string {
+	var rest []string
+	for _, s := range flatten(at(m, "linters", "settings")) {
+		if key, _, _ := strings.Cut(s, "="); !dedicatedSettings[key] {
+			rest = append(rest, s)
+		}
+	}
+	return rest
 }
 
 func at(m any, path ...string) any {

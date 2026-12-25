@@ -245,3 +245,63 @@ func TestFindDirectErrorConstructors_未覆盖分支的现有行为(t *testing.T
 		}
 	}
 }
+
+func TestFindDirectErrorConstructors_点导入gohttpkit的errors包(t *testing.T) {
+	const dotViolation = "s.go:2: 禁止点导入 gohttpkit errors 包"
+	cases := []struct {
+		name, src string
+		want      []string
+	}{
+		{
+			"点导入后写裸 NewKind", "package s\nimport . \"" + kitErrorsPath + "\"\nfunc f() { _ = NewKind(\"Bad\") }\n",
+			[]string{dotViolation},
+		},
+		{
+			"点导入后写裸 Error 字面量", "package s\nimport . \"" + kitErrorsPath + "\"\nvar _ = Error{Op: \"x\"}\n",
+			[]string{dotViolation},
+		},
+		{
+			"正常导入放行", "package s\nimport \"" + kitErrorsPath + "\"\nvar kindBad = errors.NewKind(\"s.bad\")\n",
+			nil,
+		},
+		{
+			"别名导入放行", "package s\nimport kiterr \"" + kitErrorsPath + "\"\nvar kindBad = kiterr.NewKind(\"s.bad\")\n",
+			nil,
+		},
+		{"点导入其它 errors 包不管", "package s\nimport . \"example.com/other/errors\"\nvar _ = NewKind(\"Bad\")\n", nil},
+	}
+	for _, c := range cases {
+		got, err := findDirectErrorConstructors("s.go", []byte(c.src))
+		t.Logf("%s → %v err=%v", c.name, got, err)
+		if err != nil || !slices.Equal(got, c.want) {
+			t.Errorf("%s: 得到 %v err=%v，期望 %v", c.name, got, err, c.want)
+		}
+	}
+}
+
+func TestScanErrorPolicy_跳过testdata(t *testing.T) {
+	const bad = "package sample\nimport \"errors\"\nvar x = errors.New(\"x\")\n"
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  []string
+	}{
+		{"testdata 里的 errors.New", map[string]string{"pkg/testdata/bad.go": bad, "testdata/bad.go": bad}, nil},
+		{"testdata 里语法故意写坏", map[string]string{"pkg/testdata/broken.go": "package sample\nfunc (\n"}, nil},
+		{"目录名只是含 testdata 字样仍检查", map[string]string{"pkg/mytestdata/bad.go": bad}, []string{"pkg/mytestdata/bad.go:3: 禁止 errors.New"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			initRepo(t, root, c.files)
+			got, err := scanErrorPolicy(root)
+			t.Logf("violations=%v err=%v", got, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, c.want) {
+				t.Fatalf("得到 %v，期望 %v", got, c.want)
+			}
+		})
+	}
+}

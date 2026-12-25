@@ -25,7 +25,7 @@ var fullSHARe = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var testLineTypes = map[string]bool{"feat": true, "fix": true, "refactor": true, "perf": true}
 
 // toolGeneratedTitleRe 只认 git 实际生成的标题格式；这类提交豁免标题、scope、测试行检查，会话尾注仍检查。
-var toolGeneratedTitleRe = regexp.MustCompile(`^(Merge (branch|branches|remote-tracking branch|tag|commit|pull request) |Revert "|(fixup|squash|amend)! )`)
+var toolGeneratedTitleRe = regexp.MustCompile(`^(Merge (branch|branches|remote-tracking branch|remote-tracking branches|tag|commit|pull request) |Merge (tags|commits) '|Revert "|Reapply "|(fixup|squash|amend)! )`)
 
 // scissorsLine 是 git commit -v 的剪刀线，其后是 diff，不属于提交说明。
 const scissorsLine = "# ------------------------ >8 ------------------------"

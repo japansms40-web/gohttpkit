@@ -62,7 +62,8 @@ func (c *errorPolicyChecker) add(pos token.Pos, rule string) {
 	c.violations = append(c.violations, fmt.Sprintf("%s:%d: %s", c.filename, c.fset.Position(pos).Line, rule))
 }
 
-// collectImports 记录 gohttpkit errors 包的别名与标准库 errors / fmt 的本地名；点导入标准库直接记违规。
+// collectImports 记录 gohttpkit errors 包的别名与标准库 errors / fmt 的本地名。
+// 这几个包的点导入直接记违规：点导入后只剩裸标识符，后面按「包名.成员」匹配的规则都认不出来。
 func (c *errorPolicyChecker) collectImports(f *ast.File) {
 	for _, imp := range f.Imports {
 		path, err := strconv.Unquote(imp.Path.Value)
@@ -73,6 +74,10 @@ func (c *errorPolicyChecker) collectImports(f *ast.File) {
 			alias := "errors"
 			if imp.Name != nil {
 				alias = imp.Name.Name
+			}
+			if alias == "." {
+				c.add(imp.Pos(), "禁止点导入 gohttpkit errors 包")
+				continue
 			}
 			c.kitAliases[alias] = true
 			continue
@@ -94,21 +99,9 @@ func (c *errorPolicyChecker) collectImports(f *ast.File) {
 
 // collectAllowedNewKind 记录包级 var 声明里直接作为值的 NewKind 调用；嵌套在切片、函数体里的都不算。
 func (c *errorPolicyChecker) collectAllowedNewKind(f *ast.File) {
-	for _, decl := range f.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.VAR {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			vs, ok := spec.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			for _, v := range vs.Values {
-				if call, ok := v.(*ast.CallExpr); ok && c.isKitSel(call.Fun, "NewKind") {
-					c.allowedNewKind[call] = true
-				}
-			}
+	for _, call := range packageVarCalls(f) {
+		if c.isKitSel(call.Fun, "NewKind") {
+			c.allowedNewKind[call] = true
 		}
 	}
 }
@@ -137,22 +130,18 @@ func (c *errorPolicyChecker) visit(n ast.Node) bool {
 	return true
 }
 
+// isStdCall 判断 expr 是否为标准库包 path 的成员 name；包名按本文件的导入别名解析。
+// 返回：命中则 true。
 func (c *errorPolicyChecker) isStdCall(expr ast.Expr, path, name string) bool {
-	sel, ok := expr.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != name {
-		return false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	return ok && c.imports[id.Name] == path
+	pkg, ok := selectorPackage(expr, name)
+	return ok && c.imports[pkg] == path
 }
 
+// isKitSel 判断 expr 是否为 gohttpkit errors 包的成员 name；包名按本文件的导入别名解析。
+// 返回：命中则 true。
 func (c *errorPolicyChecker) isKitSel(expr ast.Expr, name string) bool {
-	sel, ok := expr.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != name {
-		return false
-	}
-	id, ok := sel.X.(*ast.Ident)
-	return ok && c.kitAliases[id.Name]
+	pkg, ok := selectorPackage(expr, name)
+	return ok && c.kitAliases[pkg]
 }
 
 func (c *errorPolicyChecker) checkNewKind(call *ast.CallExpr) {
@@ -235,7 +224,7 @@ func isTypedPanicArg(expr ast.Expr) bool {
 	}
 }
 
-// scanErrorPolicy 检查仓库内已跟踪和未跟踪的生产 Go 文件，含独立子模块。
+// scanErrorPolicy 检查仓库内已跟踪和未跟踪的生产 Go 文件，含独立子模块，跳过 testdata/。
 // 输入 root 是 Git 仓库根目录。
 // 返回全部违规；列文件、读文件或解析失败时返回错误，不能静默放行。
 func scanErrorPolicy(root string) ([]string, error) {
@@ -246,7 +235,7 @@ func scanErrorPolicy(root string) ([]string, error) {
 	var violations []string
 	seen := make(map[string]struct{})
 	for rel := range strings.SplitSeq(listed, "\x00") {
-		if rel == "" || strings.HasSuffix(rel, "_test.go") {
+		if rel == "" || strings.HasSuffix(rel, "_test.go") || inTestdata(rel) {
 			continue
 		}
 		if _, exists := seen[rel]; exists {
