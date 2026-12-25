@@ -536,9 +536,9 @@ func TestSampleChromeLanguagePrefs_排除主码展开项(t *testing.T) {
 
 // FuzzBuildChromeAcceptLanguage 对抗任意标签列表（用 '\n' 切成 tags）。
 // 不变量：绝不 panic；不改入参切片（doc 承诺）；同输入确定性输出；
-// q 值良构（无 q=0.0 / q=1. / 负 q；跳过 tag 本身就含 ";q=" 的对抗串以免误报）。
+// q 值良构（无 q=0.0 / q=1. / 负 q；跳过 tag 本身就含 "q=" 的对抗串以免误报）。
 func FuzzBuildChromeAcceptLanguage(f *testing.F) {
-	for _, s := range []string{"zh-CN\nen\nja", "", "en-US\nen-GB", "x-private\ni-klingon", "  \n  ", "a\na\na", "-\n--\n-x"} {
+	for _, s := range []string{"zh-CN\nen\nja", "", "en-US\nen-GB", "x-private\ni-klingon", "  \n  ", "a\na\na", "-\n--\n-x", "aq=-b"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -558,7 +558,7 @@ func FuzzBuildChromeAcceptLanguage(f *testing.F) {
 
 		skipQ := false
 		for _, tg := range tags {
-			if strings.Contains(tg, ";q=") {
+			if strings.Contains(tg, "q=") {
 				skipQ = true
 				break
 			}

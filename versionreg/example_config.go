@@ -91,7 +91,8 @@ func WithParams(params map[string]string) Option {
 }
 
 // WithHeaderWhitelists 设置按 endpoint 的头白名单。
-// 输入：src 会被 NewHeaderWhitelists 深拷贝；nil 得到空集合（与「未设置、发全量头」不同）。
+// 输入：src 会被 NewHeaderWhitelists 深拷贝；nil 与未设置效果相同，都发全量头。
+// 要让某个 endpoint 一个头都不发，给它配空 map：map[Endpoint]map[string]string{ep: {}}。
 // 返回：可叠加的 Option。
 func WithHeaderWhitelists(src map[Endpoint]map[string]string) Option {
 	return func(c *Config) { c.whitelists = NewHeaderWhitelists(src) }

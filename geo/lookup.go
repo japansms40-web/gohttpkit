@@ -20,13 +20,22 @@ func normalizeCountryKey(country string) string {
 // 例：LookupCountry(map[string]string{"ID": "id"}, " id ") → ("id", nil)；
 // LookupCountry(table, "xx") → ("", &UnknownCountryError{Country: "XX"})。
 func LookupCountry(table map[string]string, country string) (string, error) {
+	return lookupCountry(table, country)
+}
+
+// lookupCountry 按归一化国家码查任意值类型的静态表。
+// 给 LookupCountry 与 TimezoneOffsetForCountry 共用：归一化规则与未命中错误只在这里定义一份。
+// 输入 table：国家码 → 值的只读表（不会改），key 须是大写；nil 表当全部未命中。country：原始国家码。
+// 返回：命中是表值（零值也算命中）；空输入或未命中是 (V 的零值, *UnknownCountryError)，Country 为归一化码（空输入为 ""）。
+func lookupCountry[V any](table map[string]V, country string) (V, error) {
+	var zero V
 	cc := normalizeCountryKey(country)
 	if cc == "" {
-		return "", &UnknownCountryError{Country: ""}
+		return zero, &UnknownCountryError{Country: ""}
 	}
 	v, ok := table[cc]
 	if !ok {
-		return "", &UnknownCountryError{Country: cc}
+		return zero, &UnknownCountryError{Country: cc}
 	}
 	return v, nil
 }

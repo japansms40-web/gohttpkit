@@ -10,8 +10,9 @@ package geo
 // 多时区国家选最具代表性城市：US→纽约 EST、AU→悉尼 AEST、CA→多伦多 EST、
 // RU→莫斯科 MSK、BR→圣保罗、MX→墨西哥城。
 //
-// 数据基于 IANA tzdata 2024 版本。已实行永久标准时间的国家（如 RU/MX/BR/AZ 等）
-// 直接使用永久偏移；NZ/AU/CL/PY 等南半球国家使用其冬令时（北半球夏季）偏移。
+// 数据基于 IANA tzdata 2024 版本，PY 取 2025a 起的永久 UTC-3。已实行永久标准时间的国家（如 RU/MX/BR/AZ/PY 等）
+// 直接使用永久偏移；NZ/AU/CL 等南半球国家使用其冬令时（北半球夏季）偏移。
+// 有 IANA 名的国家，偏移由 TestTimezoneOffsetForCountry_与IANA时区一致 对照时区库守护。
 //
 // **维护规约**：本表 keyset 必须与 countryToWebAcceptTag 完全对齐——任一边新增 country
 // 都必须同步加，由 TestTimezoneTableKeysetMatchesLocaleTable 守护。
@@ -42,7 +43,7 @@ var countryToTimezoneOffset = map[string]int{
 	"MZ": 7200, "NA": 7200, "NC": 39600, "NE": 3600, "NG": 3600, "NI": -21600,
 	"NL": 3600, "NO": 3600, "NP": 20700, "NZ": 43200, "OM": 14400, "PA": -18000,
 	"PE": -18000, "PF": -36000, "PG": 36000, "PH": 28800, "PK": 18000, "PL": 3600,
-	"PM": -10800, "PR": -14400, "PS": 7200, "PT": 0, "PW": 32400, "PY": -14400,
+	"PM": -10800, "PR": -14400, "PS": 7200, "PT": 0, "PW": 32400, "PY": -10800,
 	"QA": 10800, "RE": 14400, "RO": 7200, "RS": 3600, "RU": 10800, "RW": 7200,
 	"SA": 10800, "SC": 14400, "SD": 7200, "SE": 3600, "SG": 28800, "SI": 3600,
 	"SK": 3600, "SL": 0, "SM": 3600, "SN": 0, "SO": 10800, "SR": -10800,
@@ -60,13 +61,5 @@ var countryToTimezoneOffset = map[string]int{
 // 例："jp" → (32400, nil)；"gb" → (0, nil)；"" → (0, *UnknownCountryError{Country:""})。
 // 0 是合法 offset（GB 等 GMT+0），必须用 error 区分，不要用 offset==0 当失败。
 func TimezoneOffsetForCountry(country string) (int, error) {
-	key := normalizeCountryKey(country)
-	if key == "" {
-		return 0, &UnknownCountryError{Country: ""}
-	}
-	off, ok := countryToTimezoneOffset[key]
-	if !ok {
-		return 0, &UnknownCountryError{Country: key}
-	}
-	return off, nil
+	return lookupCountry(countryToTimezoneOffset, country)
 }
