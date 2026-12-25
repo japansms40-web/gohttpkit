@@ -10,7 +10,25 @@
 - **上调 `go.mod` 的 `go` 指令**按 minor 处理。
 - 每个版本的用户可见变化同时记入 [`../CHANGELOG.md`](../CHANGELOG.md)；打 tag、hotfix、`retract` 流程见 [`RELEASE.md`](RELEASE.md)。
 
-## v0.17.0（未发布，相对 v0.16.0）
+## v0.18.0（相对 v0.17.0）
+
+没有删除或改签名的导出符号，默认行为有变化（0.x 阶段按 minor）。升级前先看这几条：
+
+- 重试判断更严：请求 URL 里的 `timeout`、`eof` 等字样不再当成网络错误；读响应体时 ctx 结束、SOCKS5 代理拒绝凭据都不再重试。
+  依赖旧行为反复重试的调用方，自带 `RetryPolicy.IsRetryable`。
+- 自动跟随重定向不再补 `Referer`；`HTTPClient.CheckRedirect` 默认不再是 nil，按「等于 nil」判断的代码要改。
+- `httpx.transaction` 日志的 `proxy` 字段不再带用户名口令，按整串代理 URL 过滤日志的改按主机、端口过滤。
+- 直接依赖升级：`brotli` v1.3.0、`compress` v1.21.0、`golang.org/x/net` v0.65.0。
+
+## agentguard v0.3.0（`tools/agentguard/v0.3.0`，相对 v0.2.1）
+
+检查更严，导出的子命令与配置字段不变。下游升级前先跑一遍 `governance` 与 `check-errors`：
+
+- 「治理豁免」的理由必须与标记同一行，「行为变更」只认行首；PR 标题与正文要分行传入 `GOVERNANCE_OVERRIDE_TEXT`。
+- `.golangci.yml` 里没有专门规则的 linter 设置有新增或变更也会报。
+- 命令检查多拦几类写法（长选项缩写、命令替换、`-F` 说明文件、打包清单），清单见 `CHANGELOG.md`。
+
+## v0.17.0（相对 v0.16.0）
 
 破坏点（0.x 阶段按 minor）：`logger` 只留一个初始化入口，未经弃用周期（维护者决定）。
 

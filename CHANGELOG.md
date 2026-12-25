@@ -5,7 +5,62 @@
 
 ## [Unreleased]
 
-> 含破坏性变更，升 minor（预计 v0.17.0）。agentguard 随 `tools/agentguard/v0.2.0` 发布。
+## [v0.18.0] - 2026-12-25
+
+> 默认行为有变化，升 minor。agentguard 随 `tools/agentguard/v0.3.0` 发布。
+
+### 变更
+
+- `httpx`：交易日志的 `proxy` 字段只留协议、主机、端口，不再带用户名口令；代理 URL 无法可靠解析时写 `invalid_proxy_url`。
+- `httpx`：SOCKS5 代理一次拨号（含握手）最长 30 秒，`Options.Timeout` 设得更长也不放宽。
+- `httpx`：自动跟随重定向时不再由标准库补 `Referer`，上一跳的完整 URL（含查询串）不会带给目标站；
+  `HTTPClient.CheckRedirect` 默认不再是 nil，次数上限仍是 10，错误文案不变。
+- `httpx`：`Path` 是绝对 URL 时 `referer` 等于 `BaseURL`，不再把两个 URL 拼在一起。
+- `httpx`：`Path` 自带查询串或片段时，`referer` 只取前面的路径，不再把查询参数带给目标站。
+- `httpx`：严格白名单的头名一律以小写发出；同名多种写法时小写优先，大写的 `Host`、`Content-Length` 覆盖现在生效。
+- `httpx`：读响应体时调用方 ctx 结束，返回 `*ReadResponseBodyError`，不再归为可重试；带自定义 cause 的取消同样不重试。
+- `errors.IsRetryableNetworkError`：请求 URL 不参与关键词匹配，主机名或路径里碰巧含 `timeout`、`eof` 等字样时不再被误判为可重试。
+- `httpx`：SOCKS5 代理拒绝凭据（用户名口令被拒、没有可接受的认证方式）默认不再重试，返回 `*errors.Error`，
+  与 HTTP 代理的 407 一致；连不上代理、代理回复目标不可达等仍可重试。自带 `RetryPolicy.IsRetryable` 的不受影响。
+- `netproxy.ApplyProxyToTransport`：接 SOCKS5 时清空 Transport 已有的 `Proxy`，环境里配了 `HTTPS_PROXY` 也不会再经 SOCKS5 去连它；
+  接 HTTP / HTTPS 代理时仍不动已有的 `DialContext`。
+- `logger`：`Output=both` 时控制台与文件两路各自写入，一路失败不影响另一路；`Close` 之后迟到的写入直接丢弃，不会重新打开日志文件。
+- agentguard：治理守卫多认几种间接放宽：`.golangci.yml` 里没有专门规则的 linter 设置有新增或变更就报；
+  覆盖率门禁除 `?=` 外也认 `=`、`:=`、`::=` 与带 `override`、`export` 前缀的赋值；新增跳过用例的检查包含 `tb.Skip`。
+- agentguard：豁免标记收紧：「治理豁免」的理由必须与标记写在同一行；「行为变更」只认行首，后接冒号加说明，或单独一行，
+  句中提到（如「不涉及行为变更」）不再算标记。
+- agentguard：收尾检查在工作区干净时也跑治理守卫；已提交的放宽认提交说明里的标记，未提交的不认。
+- agentguard：`check-errors` 禁止点导入 gohttpkit 的 `errors` 包，并跳过 `testdata/`；`check-style` 的 lock-defer 识别带标签的加锁语句。
+- agentguard：命令检查补齐漏拦：组合短选项（`-uf`、`-qd`）、子模块 tag、反斜杠续行、控制语句与 `timeout` / `sudo` / `xargs` 之后的命令、
+  `cd` 之后的相对路径删除、`bash -ec` 一类写法、粘连的重定向、仓库外的 `.git` 与放行标记；参数数组形式的命令按词检查，
+  提交说明里的撇号不再吞掉后面的选项。
+- agentguard：命令检查继续补齐漏拦：任意位置的重定向（`echo A=1>.env`、`>log git push --force`）；`选项=值`、`@文件`、粘连短选项
+  与经管道进 xargs / shell 的凭据；`pushd` / `popd` 之后的相对路径删除、嵌套仓库的 `.git`；从仓库外写仓库内的 `.git` 与凭据、
+  从仓库外切进仓库执行的 git 命令。
+- agentguard：命令检查再补几处漏拦：git 长选项的无歧义缩写（`--no-verif`、`--force-w` 等）与 `rm --recursive` 的缩写；
+  命令替换（`$(…)` 与反引号，含双引号里的）中的命令，以及没加引号的命令替换之后的选项（`git push origin $(echo a) --force`），
+  单引号里的与转义的仍放行；`git commit` / `git merge` 用 `-F`、`--file` 给的说明文件，以及 `git merge -m` 的说明里自写的「治理豁免」
+  （说明文件只读仓库与系统临时目录里的前 1 MiB，读不到的放行）；经管道或 here-string 进 `tar -T -`、`zip -@` 的凭据文件名。
+  说明的双引号里没转义的反引号会被 shell 执行，里面是被禁命令或凭据文件时现在会拒绝，只当文字写请改用单引号。
+- agentguard：减少误拦：没加引号的命令替换之后的打印文字不再当成另一条命令（如 `echo $(date) .env`）；`grep -v .env` 筛过的清单
+  可以交给 `xargs`、`tar -T -`、`zip -@`；`$'…'` 里的 `\'` 不再当成引号结束（如 `git commit -m $'fix: don\'t commit .env'`）。
+- agentguard：减少误拦：jq / `gh --jq` 过滤器、忽略规则、grep / rg / `git ls-files` 的模式、公钥与提交说明里的凭据文件名，粘连取值的短选项（`-uno`、`-mfix`），
+  只是提到「治理豁免」的提交说明，git 自己生成的 `Reapply "…"` 与复数形式的 `Merge …` 标题。
+
+### 修复
+
+- `errors`：`IsKind` 遇到接口字段里装着切片等不可比较值的 Kind 时返回 false，不再 panic。
+- `errors`：值为 nil 的 `*RetryableError` 可以安全调用 `Error`、`Unwrap`；`IsHTTPStatus` 遇到错误链上值为 nil 的 `*HTTPStatusError` 返回 false。
+- `httpx`：带 `content-encoding` 头的空响应体（HEAD、204、304 等）返回空体，不再报解码错误；被截断的 zstd 响应不再当成空体成功。
+- `httpx`：`deflate` 支持标准的 zlib 封装，裸流照旧可用。
+- `httpx`：`Path` 已带查询串时，`Params` 用 `&` 接在后面，不再出现两个问号。
+- `geo`：巴拉圭（PY）时区偏移改为全年 UTC-3（-10800 秒）。
+- `logger`：路径与轮转参数不变时，反复 `Init` / `Close` 不再每次多留一个后台协程。
+- `logger`：同一路径嵌套 `Init` 且日志文件由外层新建时，外层的日志不再覆盖内层写的行。
+
+## [v0.17.0] - 2026-10-11
+
+> 含破坏性变更。agentguard 随 `tools/agentguard/v0.2.0` 发布。
 
 ### 破坏
 
