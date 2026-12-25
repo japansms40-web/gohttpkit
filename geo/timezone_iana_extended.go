@@ -166,7 +166,8 @@ var countryToIANATimezoneExtended = map[string]string{
 }
 
 // IANATimezoneForNewProfile 按国家代码查 IANA 时区名，覆盖 TimezoneOffsetForCountry 认识的全部国家。
-// 给「第一次为账号定画像」的场景用（如注册新号）。结果要随账号存下来，之后打开同一个账号用存下的值，不再查表。
+// 给「第一次为账号定画像」的场景用（如注册新号）。结果要随账号存下来，之后打开同一个账号用存下的值，不再查表；
+// 账号还没有地方存时区时不要接入，否则注册时是一个时区、再打开变成回落时区。
 // 已有账号没存过时区时用 IANATimezoneForCountry，未收录就沿用原来的回落值；改用本函数会让它们换时区。
 // 输入 country：ISO 3166-1 alpha-2，大小写不敏感，自动 trim。
 // 返回：命中是 (IANA 名, nil)，基础表已有的国家与 IANATimezoneForCountry 取值相同；空输入或未命中是 ("", *UnknownCountryError)。

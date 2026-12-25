@@ -18,7 +18,7 @@ package geo
 // US→纽约、AU→悉尼、CA→多伦多、RU→莫斯科、BR→圣保罗、MX→墨西哥城、ID→雅加达。
 //
 // 数据基于 IANA tzdata 2024。与 countryToTimezoneOffset 不同，本表【不覆盖】全部国家，键和值都不再增改：
-// 查不到时调用方会用回落时区建账号，补一个国家就会让这些账号下次打开时换时区。
+// 浏览器执行器重新打开账号时按当次出口国现查，查不到就用回落时区；补一个国家会让这些账号下次打开时换时区。
 // 新国家加进 countryToIANATimezoneExtended，由 IANATimezoneForNewProfile 查。
 //
 // **维护规约**：本表的每个 key 必须同时存在于 countryToTimezoneOffset，
