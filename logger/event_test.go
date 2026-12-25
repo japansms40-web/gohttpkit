@@ -16,38 +16,60 @@ func (e *changingEvent) Name() string {
 	return fmt.Sprintf("demo.%d", e.calls)
 }
 
-func TestInfoEvent_Name只求值一次(t *testing.T) {
-	buf := captureJSON(t, nil)
-	e := &changingEvent{}
-	InfoEvent(t.Context(), e)
-	got := lastLine(t, buf)
-	t.Logf("calls=%d msg=%v event=%v", e.calls, got["msg"], got["event"])
-	if e.calls != 1 || got["msg"] != "demo.1" || got["event"] != "demo.1" {
-		t.Fatalf("calls=%d msg=%v event=%v", e.calls, got["msg"], got["event"])
+// eventFuncCases 是逐个验证 Name 求值、nil 事件、attrs 隔离与调用点契约的事件函数。
+// 只列默认 info 阈值下必定输出的两端：DebugEvent 会被该阈值拦下，另有用例。
+var eventFuncCases = []struct {
+	name string
+	fn   func(context.Context, Event, ...slog.Attr)
+}{
+	{"InfoEvent", InfoEvent},
+	{"ErrorEvent", ErrorEvent},
+}
+
+func TestInfoEventErrorEvent_Name只求值一次(t *testing.T) {
+	for _, c := range eventFuncCases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureJSON(t, nil)
+			e := &changingEvent{}
+			c.fn(t.Context(), e)
+			got := lastLine(t, buf)
+			t.Logf("calls=%d msg=%v event=%v", e.calls, got["msg"], got["event"])
+			if e.calls != 1 || got["msg"] != "demo.1" || got["event"] != "demo.1" {
+				t.Fatalf("calls=%d msg=%v event=%v", e.calls, got["msg"], got["event"])
+			}
+		})
 	}
 }
 
-func TestInfoEvent_nil记录空名(t *testing.T) {
-	buf := captureJSON(t, nil)
-	var e Event
-	InfoEvent(t.Context(), e)
-	got := lastLine(t, buf)
-	t.Logf("nil Event → msg=%v event=%v", got["msg"], got["event"])
-	if got["msg"] != "" || got["event"] != "" {
-		t.Fatalf("msg=%v event=%v", got["msg"], got["event"])
+func TestInfoEventErrorEvent_nil记录空名(t *testing.T) {
+	for _, c := range eventFuncCases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureJSON(t, nil)
+			var e Event
+			c.fn(t.Context(), e)
+			got := lastLine(t, buf)
+			t.Logf("nil Event → msg=%v event=%v", got["msg"], got["event"])
+			if got["msg"] != "" || got["event"] != "" {
+				t.Fatalf("msg=%v event=%v", got["msg"], got["event"])
+			}
+		})
 	}
 }
 
-func TestInfoEvent_不改调用方容量区域(t *testing.T) {
-	buf := captureJSON(t, nil)
-	storage := make([]slog.Attr, 2)
-	storage[0] = slog.String("first", "1")
-	storage[1] = slog.String("sentinel", "keep")
-	InfoEvent(t.Context(), NewEvent("demo.done"), storage[:1]...)
-	_ = lastLine(t, buf)
-	t.Logf("storage[1]=%v", storage[1])
-	if storage[1].Key != "sentinel" || storage[1].Value.String() != "keep" {
-		t.Fatalf("调用方底层数组被覆盖: %v", storage[1])
+func TestInfoEventErrorEvent_不改调用方容量区域(t *testing.T) {
+	for _, c := range eventFuncCases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureJSON(t, nil)
+			storage := make([]slog.Attr, 2)
+			storage[0] = slog.String("first", "1")
+			storage[1] = slog.String("sentinel", "keep")
+			c.fn(t.Context(), NewEvent("demo.done"), storage[:1]...)
+			_ = lastLine(t, buf)
+			t.Logf("storage[1]=%v", storage[1])
+			if storage[1].Key != "sentinel" || storage[1].Value.String() != "keep" {
+				t.Fatalf("调用方底层数组被覆盖: %v", storage[1])
+			}
+		})
 	}
 }
 
@@ -112,37 +134,6 @@ func TestErrorEventDebugEvent_四级事件级别与名称稳定(t *testing.T) {
 	}
 }
 
-func TestErrorEvent_Name只求值一次且nil记空名(t *testing.T) {
-	buf := captureJSON(t, nil)
-	e := &changingEvent{}
-	ErrorEvent(t.Context(), e)
-	got := lastLine(t, buf)
-	t.Logf("calls=%d msg=%v event=%v", e.calls, got["msg"], got["event"])
-	if e.calls != 1 || got["msg"] != "demo.1" || got["event"] != "demo.1" {
-		t.Fatalf("calls=%d msg=%v event=%v", e.calls, got["msg"], got["event"])
-	}
-	var empty Event
-	ErrorEvent(t.Context(), empty)
-	got = lastLine(t, buf)
-	t.Logf("nil Event → msg=%v event=%v", got["msg"], got["event"])
-	if got["msg"] != "" || got["event"] != "" {
-		t.Fatalf("nil Event: msg=%v event=%v", got["msg"], got["event"])
-	}
-}
-
-func TestErrorEvent_不改调用方容量区域(t *testing.T) {
-	buf := captureJSON(t, nil)
-	storage := make([]slog.Attr, 2)
-	storage[0] = slog.String("first", "1")
-	storage[1] = slog.String("sentinel", "keep")
-	ErrorEvent(t.Context(), NewEvent("demo.done"), storage[:1]...)
-	_ = lastLine(t, buf)
-	t.Logf("storage[1]=%v", storage[1])
-	if storage[1].Key != "sentinel" || storage[1].Value.String() != "keep" {
-		t.Fatalf("调用方底层数组被覆盖: %v", storage[1])
-	}
-}
-
 func TestDebugEvent_低于阈值不写出(t *testing.T) {
 	buf := captureJSON(t, nil)
 	e := &changingEvent{}
@@ -153,27 +144,20 @@ func TestDebugEvent_低于阈值不写出(t *testing.T) {
 	}
 }
 
-func TestErrorEvent_AddSource指向调用点(t *testing.T) {
-	buf := captureJSON(t, &slog.HandlerOptions{AddSource: true})
-	ErrorEvent(t.Context(), NewEvent("demo.source"))
-	got := lastLine(t, buf)
-	src, _ := got["source"].(map[string]any)
-	file, _ := src["file"].(string)
-	t.Logf("source.file=%q", file)
-	if !strings.HasSuffix(file, "event_test.go") {
-		t.Fatalf("source.file=%q, want *event_test.go", file)
-	}
-}
-
-func TestInfoEvent_AddSource指向调用点(t *testing.T) {
-	buf := captureJSON(t, &slog.HandlerOptions{AddSource: true})
-	InfoEvent(t.Context(), NewEvent("demo.source"))
-	got := lastLine(t, buf)
-	src, _ := got["source"].(map[string]any)
-	file, _ := src["file"].(string)
-	t.Logf("source.file=%q", file)
-	if !strings.HasSuffix(file, "event_test.go") {
-		t.Fatalf("source.file=%q, want *event_test.go", file)
+func TestInfoEventErrorEvent_AddSource指向调用点(t *testing.T) {
+	for _, c := range eventFuncCases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureJSON(t, &slog.HandlerOptions{AddSource: true})
+			// 必须在本闭包里直接调用：断言的是调用点所在文件，多包一层就测不出 callers skip 偏移。
+			c.fn(t.Context(), NewEvent("demo.source"))
+			got := lastLine(t, buf)
+			src, _ := got["source"].(map[string]any)
+			file, _ := src["file"].(string)
+			t.Logf("source.file=%q", file)
+			if !strings.HasSuffix(file, "event_test.go") {
+				t.Fatalf("source.file=%q, want *event_test.go", file)
+			}
+		})
 	}
 }
 

@@ -10,9 +10,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
+
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 // mustInit 调 Init 并在用例结束时 Close，保证进程级日志状态不泄漏到别的用例。
@@ -32,6 +37,12 @@ type processLogState struct {
 	stdFlags    int
 	live        *session
 }
+
+// failingWriter 是写不进去的输出，模拟终端已关闭或磁盘写满。
+type failingWriter struct{ err error }
+
+// Write 一个字节都不写，返回固定错误。
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func snapshotLogState() processLogState {
 	lifecycleMu.Lock()
@@ -125,6 +136,72 @@ func TestInit_both同时写控制台与文件(t *testing.T) {
 	if err != nil || !strings.Contains(string(fileData), "both-unique-abc") {
 		t.Fatalf("both 模式未写入文件: err=%v data=%s", err, fileData)
 	}
+}
+
+func TestInit_both控制台写失败时文件仍收到日志(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "both.log")
+	mustInit(t, Config{Level: LevelInfo, Output: OutputBoth, Filename: path, Writer: failingWriter{err: syscall.EIO}})
+
+	Info(t.Context(), "console-broken-first")
+	Info(t.Context(), "console-broken-second")
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("file=%s", data)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("控制台不可写时文件仍应有 2 行，实际 %d 行: %s", len(lines), data)
+	}
+	for i, want := range []string{"console-broken-first", "console-broken-second"} {
+		if !json.Valid([]byte(lines[i])) || !strings.Contains(lines[i], want) {
+			t.Fatalf("第 %d 行应是含 %s 的完整 JSON: %s", i, want, lines[i])
+		}
+	}
+}
+
+func TestTeeWriter_两路都写完再返回第一个错误(t *testing.T) {
+	consoleErr := errors.New("控制台不可写")
+	fileErr := errors.New("磁盘写满")
+	const line = "one full line\n"
+	cases := []struct {
+		name        string
+		consoleErr  error
+		fileErr     error
+		wantN       int
+		wantErr     error
+		wantConsole string
+		wantFile    string
+	}{
+		{"两路都成功", nil, nil, len(line), nil, line, line},
+		{"控制台失败，文件仍写入", consoleErr, nil, 0, consoleErr, "", line},
+		{"文件失败，控制台仍写入", nil, fileErr, 0, fileErr, line, ""},
+		{"两路都失败，返回先写的控制台的错误", consoleErr, fileErr, 0, consoleErr, "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var console, file bytes.Buffer
+			w := teeWriter{console: writerOrFailure(&console, c.consoleErr), file: writerOrFailure(&file, c.fileErr)}
+
+			n, err := w.Write([]byte(line))
+
+			if n != c.wantN || !errors.Is(err, c.wantErr) {
+				t.Fatalf("Write() = (%d, %v), want (%d, %v)", n, err, c.wantN, c.wantErr)
+			}
+			if console.String() != c.wantConsole || file.String() != c.wantFile {
+				t.Fatalf("控制台 %q、文件 %q，want %q、%q", console.String(), file.String(), c.wantConsole, c.wantFile)
+			}
+		})
+	}
+}
+
+// writerOrFailure 返回用例要的那一路输出：err 非 nil 时是写不进去的输出，否则就是 w。
+func writerOrFailure(w io.Writer, err error) io.Writer {
+	if err != nil {
+		return failingWriter{err: err}
+	}
+	return w
 }
 
 func TestInit_Writer为nil且未知Output时写stdout(t *testing.T) {
@@ -476,6 +553,305 @@ func TestClose_还原进程日志状态(t *testing.T) {
 	t.Logf("file after close=%q", data)
 	if strings.Contains(string(data), "after-close-should-not-reach-file") {
 		t.Fatalf("Close 之后不应再写入那次 Init 的日志文件: %s", data)
+	}
+}
+
+func TestClose_之后旧logger的写入不重新打开文件(t *testing.T) {
+	for _, output := range []Output{OutputFile, OutputBoth} {
+		t.Run(string(output), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "stale.log")
+			var console bytes.Buffer
+			if err := Init(Config{Level: LevelInfo, Output: output, Filename: path, Writer: &console}); err != nil {
+				t.Fatal(err)
+			}
+			stale := slog.Default()
+			derived := stale.With(slog.String("module", "third-party"))
+			Close()
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+
+			stale.Info("stale-after-close")
+			derived.Info("derived-after-close")
+
+			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("Close 之后的写入应丢弃，不应重新创建日志文件: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestClose_与旧logger的写入并发时返回后文件不再增长(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "race.log")
+	if err := Init(Config{Level: LevelInfo, Output: OutputFile, Filename: path}); err != nil {
+		t.Fatal(err)
+	}
+	stale := slog.Default()
+	stop := make(chan struct{})
+	var started, done sync.WaitGroup
+	for range 4 {
+		started.Add(1)
+		done.Go(func() {
+			stale.Info("before-close")
+			started.Done()
+			for {
+				select {
+				case <-stop:
+					stale.Info("after-close")
+					return
+				default:
+					stale.Info("racing-close")
+				}
+			}
+		})
+	}
+	started.Wait()
+
+	Close()
+
+	atClose, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(stop)
+	done.Wait()
+	final, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Close 返回时 %d 字节，写入全部结束后 %d 字节", len(atClose), len(final))
+	if strings.Count(string(atClose), "before-close") != 4 {
+		t.Fatal("Close 之前的写入应已落盘")
+	}
+	if len(final) != len(atClose) {
+		t.Fatalf("Close 返回后文件还在增长: %d → %d 字节", len(atClose), len(final))
+	}
+}
+
+// liveFiles 返回还没撤销的各层 Init 正在写的轮转文件，由内到外；没有落盘的层不出现。
+func liveFiles() []*lumberjack.Logger {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	var files []*lumberjack.Logger
+	for s := live; s != nil; s = s.parent {
+		if s.file != nil {
+			files = append(files, s.file.rotating)
+		}
+	}
+	return files
+}
+
+// initFile 按 c 落盘初始化，返回这次 Init 用的轮转文件；由调用方负责 Close。
+func initFile(t *testing.T, c Config) *lumberjack.Logger {
+	t.Helper()
+	c.Output = OutputFile
+	if err := Init(c); err != nil {
+		t.Fatalf("Init(%+v) 失败: %v", c, err)
+	}
+	return liveFiles()[0]
+}
+
+func TestInitClose_同参数反复落盘协程数不增长(t *testing.T) {
+	const (
+		rounds    = 30
+		waitLimit = 3 * time.Second // 别的用例留下的协程可能还在退出，轮询的上限
+	)
+	cases := []struct {
+		name  string
+		depth int // 每轮嵌套几层同参数的 Init
+	}{
+		{"单层", 1},
+		{"嵌套两层", 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := Config{Level: LevelInfo, Filename: filepath.Join(t.TempDir(), "churn.log"), MaxSize: 1, MaxBackups: 2}
+			round := func() {
+				for range c.depth {
+					initFile(t, cfg)
+				}
+				Info(t.Context(), "churn")
+				for range c.depth {
+					Close()
+				}
+			}
+			round() // 第一轮留下的协程是上限，之后不能再多
+			before := runtime.NumGoroutine()
+
+			for range rounds {
+				round()
+			}
+
+			deadline := time.Now().Add(waitLimit)
+			for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			after := runtime.NumGoroutine()
+			t.Logf("协程数 第一轮之后=%d 再跑 %d 轮之后=%d", before, rounds, after)
+			if after > before {
+				t.Fatalf("协程数从 %d 增长到 %d", before, after)
+			}
+			data, err := os.ReadFile(cfg.Filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(data), `"msg":"churn"`); got != rounds+1 {
+				t.Fatalf("文件里有 %d 行, want %d", got, rounds+1)
+			}
+		})
+	}
+}
+
+func TestInitClose_并发落盘时同一个轮转文件不被两次Init同时拿到(t *testing.T) {
+	const workers = 8
+	cfg := Config{Level: LevelInfo, Output: OutputFile, Filename: filepath.Join(t.TempDir(), "parallel.log")}
+	initFile(t, cfg) // 先把文件建好：轮转库的几个实例同时新建同一个文件会互相改名，那是它自己的限制，不是这里要测的
+	Close()
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range 20 {
+				if err := Init(cfg); err != nil {
+					t.Error(err)
+					return
+				}
+				Info(t.Context(), "parallel")
+				Close()
+			}
+		})
+	}
+	wg.Wait()
+
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	seen := map[*lumberjack.Logger]bool{}
+	for _, idle := range idleFiles {
+		if idle.Filename != cfg.Filename {
+			continue
+		}
+		if seen[idle] {
+			t.Fatal("同一个轮转文件在空闲表里出现两次，说明曾被两次 Init 同时使用")
+		}
+		seen[idle] = true
+	}
+	t.Logf("%d 个协程跑完后，空闲表里有 %d 个该路径的轮转文件", workers, len(seen))
+	if len(seen) == 0 || len(seen) > workers {
+		t.Fatalf("空闲的轮转文件有 %d 个, want 1 到 %d 个", len(seen), workers)
+	}
+}
+
+func TestInit_嵌套同路径时两层各用各的文件(t *testing.T) {
+	cfg := Config{Level: LevelInfo, Filename: filepath.Join(t.TempDir(), "nested.log")}
+	for _, round := range []string{"新建", "复用"} { // 第二轮两层都从空闲表取，仍不能取到同一个
+		t.Run(round, func(t *testing.T) {
+			outer := initFile(t, cfg)
+			inner := initFile(t, cfg)
+			Info(t.Context(), round+"-inner")
+			Close()
+			Info(t.Context(), round+"-outer")
+			Close()
+
+			if inner == outer {
+				t.Fatal("同时活动的两次 Init 共用了一个轮转文件，内层 Close 会关掉外层正在写的句柄")
+			}
+			data, err := os.ReadFile(cfg.Filename)
+			t.Logf("body=%s err=%v", data, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{round + "-inner", round + "-outer"} {
+				if strings.Count(string(data), want) != 1 {
+					t.Fatalf("文件里应恰好有一行 %s: %s", want, data)
+				}
+			}
+		})
+	}
+}
+
+func TestInit_复用轮转文件后新日志写入而旧logger仍被丢弃(t *testing.T) {
+	cfg := Config{Level: LevelInfo, Filename: filepath.Join(t.TempDir(), "reuse.log"), MaxSize: 1}
+	first := initFile(t, cfg)
+	stale := slog.Default()
+	Info(t.Context(), "first-session")
+	Close()
+
+	second := initFile(t, cfg)
+	stale.Info("stale-while-reused")
+	Info(t.Context(), "second-session")
+	Close()
+	stale.Info("stale-after-reuse")
+
+	if second != first {
+		t.Fatal("轮转参数完全相同，应复用已关闭的轮转文件")
+	}
+	data, err := os.ReadFile(cfg.Filename)
+	t.Logf("body=%s err=%v", data, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "first-session") || !strings.Contains(string(data), "second-session") {
+		t.Fatalf("两次 Init 期间的日志都应落盘: %s", data)
+	}
+	if strings.Contains(string(data), "stale") {
+		t.Fatalf("Close 之前取到的旧 logger 不该经复用的文件写进来: %s", data)
+	}
+}
+
+func TestInit_轮转参数有一项不同就不复用(t *testing.T) {
+	dir := t.TempDir()
+	base := Config{Filename: filepath.Join(dir, "base.log"), MaxSize: 1, MaxBackups: 2, MaxAge: 3}
+	first := initFile(t, base)
+	Close()
+	cases := []struct {
+		name   string
+		mutate func(c *Config)
+	}{
+		{"路径", func(c *Config) { c.Filename = filepath.Join(dir, "other.log") }},
+		{"MaxSize", func(c *Config) { c.MaxSize++ }},
+		{"MaxBackups", func(c *Config) { c.MaxBackups++ }},
+		{"MaxAge", func(c *Config) { c.MaxAge++ }},
+		{"Compress", func(c *Config) { c.Compress = true }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			changed := base
+			c.mutate(&changed)
+			got := initFile(t, changed)
+			Close()
+			if got == first {
+				t.Fatal("参数不同却复用了，日志会按旧参数轮转")
+			}
+		})
+	}
+	again := initFile(t, base)
+	Close()
+	if again != first {
+		t.Fatal("参数改回来之后应复用最初的那个")
+	}
+}
+
+func TestInit_打开失败的轮转文件不再复用(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	cfg := Config{Filename: filepath.Join(dir, "app.log")}
+	first := initFile(t, cfg)
+	Close()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil { // 目录换成同名普通文件，打不开
+		t.Fatal(err)
+	}
+	failing := cfg
+	failing.Output = OutputFile
+	assertFileSetup(t, Init(failing), "open", cfg.Filename)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	again := initFile(t, cfg)
+	Close()
+	if again == first {
+		t.Fatal("打开失败的轮转文件不该回到空闲表")
 	}
 }
 

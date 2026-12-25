@@ -222,47 +222,25 @@ func TestLogger_并发With与Set混跑(t *testing.T) {
 	t.Logf("8×2 goroutine ×100 次 With/Info 与 Set 混跑结束")
 }
 
-func TestLoggerEvent_两级msg与event同值且带module(t *testing.T) {
-	buf := captureJSON(t, nil)
+func TestLoggerEvent_四级msg与event同值且带module(t *testing.T) {
+	debugLevel := &slog.HandlerOptions{Level: slog.LevelDebug}
 	l := Named("m")
 	cases := []struct {
 		name  string
+		opts  *slog.HandlerOptions // nil 用 slog 默认阈值 info
 		fn    func(Event, ...slog.Attr)
 		level string
 	}{
-		{"InfoEvent", l.InfoEvent, "INFO"},
-		{"WarnEvent", l.WarnEvent, "WARN"},
+		{"debug阈值DebugEvent", debugLevel, l.DebugEvent, "DEBUG"},
+		{"debug阈值InfoEvent", debugLevel, l.InfoEvent, "INFO"},
+		{"debug阈值WarnEvent", debugLevel, l.WarnEvent, "WARN"},
+		{"debug阈值ErrorEvent", debugLevel, l.ErrorEvent, "ERROR"},
+		{"默认阈值InfoEvent", nil, l.InfoEvent, "INFO"},
+		{"默认阈值WarnEvent", nil, l.WarnEvent, "WARN"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			buf.Reset()
-			c.fn(NewEvent("demo.done"), slog.Int("n", 7))
-			m := lastLine(t, buf)
-			t.Logf("line=%v", m)
-			if m["level"] != c.level || m["msg"] != "demo.done" || m[FieldEvent] != "demo.done" {
-				t.Fatalf("level/msg/event 不符: %v", m)
-			}
-			if m[FieldModule] != "m" || m["n"] != float64(7) {
-				t.Fatalf("module/attr 未透传: %v", m)
-			}
-		})
-	}
-}
-
-func TestLoggerEvent_Error与Debug级别msg与event同值且带module(t *testing.T) {
-	buf := captureJSON(t, &slog.HandlerOptions{Level: slog.LevelDebug})
-	l := Named("m")
-	cases := []struct {
-		name  string
-		fn    func(Event, ...slog.Attr)
-		level string
-	}{
-		{"DebugEvent", l.DebugEvent, "DEBUG"},
-		{"ErrorEvent", l.ErrorEvent, "ERROR"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			buf.Reset()
+			buf := captureJSON(t, c.opts)
 			c.fn(NewEvent("demo.done"), slog.Int("n", 7))
 			m := lastLine(t, buf)
 			t.Logf("line=%v", m)
