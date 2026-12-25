@@ -14,6 +14,8 @@
 //     goroutine 共享，若共享须自行加锁；rng == nil 时用 math/rand/v2 顶层源，可并发。
 //   - Android 端 locale 只在子包 geo/locale_mobile（包名 localemobile）维护：Meta 系 App 五个 locale header
 //     一个 header 一个文件，一张字面量表 + 一个 XxxForCountry，keyset 与本包对齐。本包不再另存 Android locale 表。
+//   - IANA 时区名分两个入口：第一次为账号定画像用 IANATimezoneForNewProfile（覆盖全部国家）；重新打开没存过时区的
+//     已有账号用 IANATimezoneForCountry（只有一部分国家）。用错会让已有账号换时区，原因见 timezone_iana_extended.go。
 //   - 查表公用函数在 lookup.go；LookupCountry 导出给子包与下游自建国家表复用，保证归一化与未命中错误一致。
 //     显式 locale / country 的优先级由调用方组合。
 //   - 查表未命中是 *UnknownCountryError；extra 负数是 *InvalidExtraLanguageCountError；
@@ -25,11 +27,12 @@
 // 文件结构：
 //
 //	geo/
-//	├── doc.go            包文档（本文件）
-//	├── errors.go         本包类型错误：UnknownCountryError 等
-//	├── locale_web.go     国家 → Chrome data-code，及 Chromium 规则的 Accept-Language 拼装
-//	├── lookup.go         LookupCountry：国家码归一化查表与未命中错误（子包共用）
-//	├── timezone.go       国家 → 冬令时偏移秒数（TimezoneOffsetForCountry）
-//	├── timezone_iana.go  国家 → IANA 时区名称（子集表）
-//	└── locale_mobile/    子包 localemobile：Android 端五个 locale header
+//	├── doc.go                     包文档（本文件）
+//	├── errors.go                  本包类型错误：UnknownCountryError 等
+//	├── locale_web.go              国家 → Chrome data-code，及 Chromium 规则的 Accept-Language 拼装
+//	├── lookup.go                  LookupCountry：国家码归一化查表与未命中错误（子包共用）
+//	├── timezone.go                国家 → 冬令时偏移秒数（TimezoneOffsetForCountry）
+//	├── timezone_iana.go           国家 → IANA 时区名称（基础表，子集）
+//	├── timezone_iana_extended.go  国家 → IANA 时区名称（其余国家）与新画像入口 IANATimezoneForNewProfile
+//	└── locale_mobile/             子包 localemobile：Android 端五个 locale header
 package geo

@@ -1,8 +1,8 @@
 package geo
 
-// timezone_iana.go —— 国家码 → IANA 时区名称（子集表）。
-// 独立成文件：它不要求覆盖全部国家，和偏移秒数全量表分开，避免「补一个 CDP 时区」
-// 被误当成必须同步加进 offset 表之外的义务（反过来：本表 key 必须已在 offset 表里）。
+// timezone_iana.go —— 国家码 → IANA 时区名称（基础表，子集）。
+// 独立成文件：它不覆盖全部国家，和偏移秒数全量表分开（反过来：本表 key 必须已在 offset 表里）。
+// 其余国家在 timezone_iana_extended.go，两张表不合并，原因见那里的文件头。
 
 // countryToIANATimezone 按 ISO 3166-1 alpha-2 国家代码给出 IANA 时区【名称】。
 //
@@ -17,8 +17,9 @@ package geo
 // 多时区国家取最具代表性的城市，与 countryToTimezoneOffset 的选取保持一致：
 // US→纽约、AU→悉尼、CA→多伦多、RU→莫斯科、BR→圣保罗、MX→墨西哥城、ID→雅加达。
 //
-// 数据基于 IANA tzdata 2024。与 countryToTimezoneOffset 不同，本表【不要求】覆盖全部国家：
-// 只收注册/养号业务实际会用到的出口国，缺了就补。
+// 数据基于 IANA tzdata 2024。与 countryToTimezoneOffset 不同，本表【不覆盖】全部国家，键和值都不再增改：
+// 查不到时调用方会用回落时区建账号，补一个国家就会让这些账号下次打开时换时区。
+// 新国家加进 countryToIANATimezoneExtended，由 IANATimezoneForNewProfile 查。
 //
 // **维护规约**：本表的每个 key 必须同时存在于 countryToTimezoneOffset，
 // 由 TestIANATableKeysAreKnownCountries 守护——防止写错国家码后静默失效。
@@ -119,6 +120,8 @@ var countryToIANATimezone = map[string]string{
 }
 
 // IANATimezoneForCountry 按国家代码查 IANA 时区名（子集表，不覆盖全部国家）。
+// 给「重新打开已有账号、而账号没存过时区」的场景用：查不到的国家一直查不到，回落结果前后一致。
+// 第一次为账号定画像时用 IANATimezoneForNewProfile，它覆盖全部国家。
 // 输入 country：ISO 3166-1 alpha-2；空串直接未命中。内部会归一化。
 // 返回：命中是 (IANA 名, true)；未收录或空输入是 ("", false)。本函数不返回 error。
 // 例："us" → ("America/New_York", true)；"xx" / "" → ("", false)。

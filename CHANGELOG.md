@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### 新增
+
+- `geo`：`IANATimezoneForNewProfile` 按国家查 IANA 时区名，覆盖 `TimezoneOffsetForCountry` 认识的全部 216 国，给第一次为账号定画像的场景用；
+  结果要随账号存下来。`IANATimezoneForCountry` 仍只收原来的 78 国、取值不变，已有账号没存过时区时继续用它，免得换时区。
+
 ## [v0.18.0] - 2026-12-25
 
 > 默认行为有变化，升 minor。agentguard 随 `tools/agentguard/v0.3.0` 发布。
