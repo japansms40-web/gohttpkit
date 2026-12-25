@@ -10,6 +10,12 @@
 - **上调 `go.mod` 的 `go` 指令**按 minor 处理。
 - 每个版本的用户可见变化同时记入 [`../CHANGELOG.md`](../CHANGELOG.md)；打 tag、hotfix、`retract` 流程见 [`RELEASE.md`](RELEASE.md)。
 
+## v0.19.0（相对 v0.18.0）
+
+只新增导出符号 `geo.IANATimezoneForNewProfile`，没有删除或改签名，默认行为不变，下游可直接升级。
+
+- 它给第一次为账号定画像的场景用，结果要随账号存下来；已有账号没存过时区时继续用 `IANATimezoneForCountry`，直接换用会让这些账号换时区。
+
 ## v0.18.0（相对 v0.17.0）
 
 没有删除或改签名的导出符号，默认行为有变化（0.x 阶段按 minor）。升级前先看这几条：

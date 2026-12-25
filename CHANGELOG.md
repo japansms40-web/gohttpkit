@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [v0.19.0] - 2026-12-25
+
 ### 新增
 
 - `geo`：`IANATimezoneForNewProfile` 按国家查 IANA 时区名，覆盖 `TimezoneOffsetForCountry` 认识的全部 216 国，给第一次为账号定画像的场景用；
