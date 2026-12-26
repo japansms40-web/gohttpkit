@@ -115,17 +115,19 @@ func assertClosed(t *testing.T, closed <-chan struct{}) {
 
 func TestApplyProxy_SOCKS5代理不应答时拨号在上限内返回(t *testing.T) {
 	cases := []struct {
-		name  string
-		reply []byte // 代理卡住之前回的字节
+		name   string
+		scheme string // 协议名不分大小写，大写时同样要有上限
+		reply  []byte // 代理卡住之前回的字节
 	}{
-		{"接受连接后不回握手", nil},
-		{"回了认证方式但不回 CONNECT 结果", []byte{0x05, 0x00}},
+		{"接受连接后不回握手", "socks5", nil},
+		{"协议名大写时不回握手", "SOCKS5", nil},
+		{"回了认证方式但不回 CONNECT 结果", "socks5", []byte{0x05, 0x00}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			addr, closed := serveStuckSOCKS5(t, tc.reply)
 			tr := &http.Transport{}
-			if err := applyProxy(tr, "socks5://"+addr, 50*time.Millisecond); err != nil {
+			if err := applyProxy(tr, tc.scheme+"://"+addr, 50*time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), socksTestGuard)
