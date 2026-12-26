@@ -39,6 +39,7 @@ func NewBodyDecodeInterceptor() httpx.Interceptor { return &bodyDecodeIntercepto
 // 体为空（HEAD、204、304、禁重定向的 302 等）→ 空体成功，不管有没有编码头；
 // reader 初始化失败 → *httpx.ContentEncodingError；
 // 调用方 ctx 在读体时结束 → *httpx.ReadResponseBodyError，不算可重试；
+// 压缩流已完整但响应没收齐（少于声明长度、缺结束块）→ 与读体中途断开同样归类，不交出内容；
 // 可重试读错 → *errors.RetryableError；普通读错 → *httpx.ReadResponseBodyError。
 func (i *bodyDecodeInterceptor) Intercept(ch *httpx.Chain) (*httpx.Response, error) {
 	resp, err := ch.Proceed()
@@ -95,6 +96,9 @@ func (i *bodyDecodeInterceptor) Intercept(ch *httpx.Chain) (*httpx.Response, err
 	case httpx.EncodingDeflate:
 		fr, ferr := newDeflateReader(src)
 		if ferr != nil {
+			if causedByContext(ctx, ferr) {
+				return nil, readBodyError(ctx, encoding, rawEncoding, ferr)
+			}
 			return nil, &httpx.ContentEncodingError{Encoding: httpx.EncodingDeflate, Err: ferr}
 		}
 		defer func() { _ = fr.Close() }()
@@ -106,6 +110,14 @@ func (i *bodyDecodeInterceptor) Intercept(ch *httpx.Chain) (*httpx.Response, err
 	body, rerr := io.ReadAll(reader)
 	if rerr != nil {
 		return nil, readBodyError(ctx, encoding, rawEncoding, rerr)
+	}
+	// 解压成功不等于响应收齐：deflate 读完自己的流就停，zstd 把帧边界上的 io.ErrUnexpectedEOF 当成正常结束。
+	// 所以再读到响应结束，多余字节照旧忽略，被 zstd 吞掉的错误由 stickyErrorReader 再给一次。
+	// 只等本次响应结束，不等长连接断开；gzip、br、zstd 解压成功时已读到结束，会多等的只有 deflate：
+	// 对端发完 deflate 流却不结束响应，要等到调用方 ctx 或 Client 超时才报错，与 gzip 一致。
+	// 边读边丢，不随多余字节的长度占内存；不设字节上限，没读到结束就判断不了是否收齐，耗时由上面两个超时兜底。
+	if _, derr := io.Copy(io.Discard, src); derr != nil {
+		return nil, readBodyError(ctx, encoding, rawEncoding, derr)
 	}
 
 	resp.Body = body
@@ -141,7 +153,8 @@ func newDeflateReader(src *bufio.Reader) (io.ReadCloser, error) {
 
 // stickyErrorReader 记住底层第一次返回的错误，之后的读取都返回它。
 // 给 Intercept 的探测：bufio 的 Peek 会取走错误，而标准库的响应体只在第一次读错时给出 ctx 的结束原因，
-// 再读得到的是底层连接错误，就判断不出是调用方结束了请求。只在一次 Intercept 内顺序使用，不并发。
+// 再读得到的是底层连接错误，就判断不出是调用方结束了请求。解压后的收齐检查也靠它取回被 zstd 吞掉的读错。
+// 只在一次 Intercept 内顺序使用，不并发。
 type stickyErrorReader struct {
 	r   io.Reader
 	err error // 第一次读错，nil 表示还没出错

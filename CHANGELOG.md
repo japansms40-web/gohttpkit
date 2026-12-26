@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+### 变更
+
+- `httpx`：`deflate` 响应要等整个响应结束才返回，与 gzip、br、zstd 一致；对端发完压缩流却不结束响应时，
+  原来直接成功，现在等到调用方 ctx 或 `Options.Timeout` 到期后报错。压缩流后面的多余字节仍然忽略。
+
+### 修复
+
+- `httpx`：压缩流本身完整、但响应没收齐时（少于 `Content-Length`、缺分块结束块、多个 zstd 帧只到了前几个），`deflate` 与 `zstd`
+  不再把残缺正文当成功返回，改报 `*errors.RetryableError`（`Attempts` 为 1，包着 `io.ErrUnexpectedEOF` 等读错），与 gzip、br 一致；库内不重发。
+- `httpx`：读 `deflate`（zlib 封装）的预置字典标识时调用方 ctx 结束，返回 `*ReadResponseBodyError`，不再报成 `*ContentEncodingError`。
+
 ## [v0.19.0] - 2026-12-25
 
 ### 新增

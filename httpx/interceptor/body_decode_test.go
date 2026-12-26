@@ -10,8 +10,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -419,6 +421,7 @@ func TestBodyDecode_体被截断仍报错(t *testing.T) {
 			{"声明了长度但一个字节都没到", 0, len(full)},
 			{"声明了长度但只到一个字节", 1, len(full)},
 			{"声明了长度但只到一半", half, len(full)},
+			{"压缩流完整但比声明的少一个字节", len(full), len(full) + 1},
 			{"响应完整但只有一个字节", 1, 1},
 			{"响应完整但压缩流只有一半", half, half},
 		}
@@ -437,6 +440,59 @@ func TestBodyDecode_体被截断仍报错(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestBodyDecode_响应收齐时交出完整正文 确认「响应必须收齐」不误伤正常响应：
+// 服务端发完后不关连接，客户端只等到这次响应结束，不等连接断开；deflate 流后面的多余字节仍然忽略。
+func TestBodyDecode_响应收齐时交出完整正文(t *testing.T) {
+	first := []byte(strings.Repeat("第一帧原文 ", 40))
+	second := []byte(strings.Repeat("第二帧原文 ", 40))
+	both := slices.Concat(first, second)
+	raw := compressBytes(t, "deflate", first)
+	wrapped := zlibBytes(t, zlib.DefaultCompression, nil, first)
+	zstdFrame := compressBytes(t, "zstd", first)
+	zstdFrames := slices.Concat(zstdFrame, compressBytes(t, "zstd", second))
+	extra := []byte("多余字节")
+	largeExtra := bytes.Repeat([]byte{0xff}, 1<<20) // 远超各级读缓冲，读尽它要多次读连接
+
+	cases := []struct {
+		name     string
+		encoding string
+		body     []byte
+		chunked  bool // true 不声明长度、分块发送，false 声明的长度等于 body
+		want     []byte
+	}{
+		{"deflate 裸流，长度正好", "deflate", raw, false, first},
+		{"deflate 裸流，分块", "deflate", raw, true, first},
+		{"deflate zlib 封装，长度正好", "deflate", wrapped, false, first},
+		{"deflate zlib 封装，分块", "deflate", wrapped, true, first},
+		{"deflate 裸流后有多余字节，长度正好", "deflate", slices.Concat(raw, extra), false, first},
+		{"deflate 裸流后有多余字节，分块", "deflate", slices.Concat(raw, extra), true, first},
+		{"deflate zlib 封装后有多余字节，长度正好", "deflate", slices.Concat(wrapped, extra), false, first},
+		{"deflate 裸流后有 1 MiB 多余字节，长度正好", "deflate", slices.Concat(raw, largeExtra), false, first},
+		{"zstd 单帧，长度正好", "zstd", zstdFrame, false, first},
+		{"zstd 单帧，分块", "zstd", zstdFrame, true, first},
+		{"zstd 两帧，长度正好", "zstd", zstdFrames, false, both},
+		{"zstd 两帧，分块", "zstd", zstdFrames, true, both},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-encoding", tc.encoding)
+				if !tc.chunked {
+					w.Header().Set("content-length", strconv.Itoa(len(tc.body)))
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tc.body)
+				_ = http.NewResponseController(w).Flush() // 没声明长度时，先发响应头才会用分块
+			})
+			got, err := newClient(t, srv.Server, nil).Get(t.Context(), "/x", nil)
+			t.Logf("响应体 %d 字节，解出 %d 字节 err=%v", len(tc.body), len(got), err)
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("解压结果=%q err=%v, want %q", got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -522,6 +578,8 @@ func TestBodyDecode_读体时调用方ctx结束不算可重试(t *testing.T) {
 	payload := []byte(strings.Repeat("读体挂住用例 ", 40))
 	gz := compressBytes(t, "gzip", payload)
 	deflated := compressBytes(t, "deflate", payload)
+	// 带预置字典标记的头，后面本该有 4 字节字典标识
+	dictHead := zlibBytes(t, zlib.DefaultCompression, []byte("dict"), payload)[:2]
 	loginTimeout := errors.New("login timeout") // 文案命中可重试关键词表
 
 	cases := []struct {
@@ -536,6 +594,8 @@ func TestBodyDecode_读体时调用方ctx结束不算可重试(t *testing.T) {
 		{"gzip 数据到了一半", httpx.EncodingGzip, gz[:len(gz)/2]},
 		{"deflate 一个字节都没到", httpx.EncodingDeflate, nil},
 		{"deflate 只到一个字节", httpx.EncodingDeflate, deflated[:1]},
+		{"deflate 只到带字典标记的头", httpx.EncodingDeflate, dictHead},
+		{"deflate 流已完整但响应没结束", httpx.EncodingDeflate, deflated},
 		{"br 一个字节都没到", httpx.EncodingBr, nil},
 		{"zstd 一个字节都没到", httpx.EncodingZstd, nil},
 	}
@@ -617,6 +677,14 @@ func TestBodyDecode_连接在正文中途断开归为可重试且不重发(t *te
 	const chunked = "Transfer-Encoding: chunked\r\n\r\n"
 	gz := string(compressBytes(t, "gzip", []byte(strings.Repeat("正文中途断开 ", 40))))
 	gzipHead := "Content-Encoding: gzip\r\nContent-Length: " + strconv.Itoa(len(gz)) + "\r\n\r\n"
+	// 下面几段的压缩流本身完整，缺的是响应的剩余部分
+	deflated := string(compressBytes(t, "deflate", []byte("deflate 原文")))
+	deflateHead := "Content-Encoding: deflate\r\nContent-Length: " + strconv.Itoa(len(deflated)+1) + "\r\n\r\n"
+	frame := string(compressBytes(t, "zstd", []byte("zstd 单帧原文")))
+	zstdHead := "Content-Encoding: zstd\r\nContent-Length: "
+	oneChunk := func(encoding, body string) string {
+		return "Content-Encoding: " + encoding + "\r\n" + chunked + strconv.FormatInt(int64(len(body)), 16) + "\r\n" + body + "\r\n"
+	}
 	cases := []struct {
 		name  string
 		sent  string // 状态行之后实际发出的响应头与正文
@@ -632,28 +700,61 @@ func TestBodyDecode_连接在正文中途断开归为可重试且不重发(t *te
 		{"没有长度、靠断开结束，RST", "Connection: close\r\n\r\nhello", true, syscall.ECONNRESET},
 		{"gzip 到了一半，FIN", gzipHead + gz[:len(gz)/2], false, io.ErrUnexpectedEOF},
 		{"gzip 到了一半，RST", gzipHead + gz[:len(gz)/2], true, syscall.ECONNRESET},
+		{"deflate 流完整但差一个字节，FIN", deflateHead + deflated, false, io.ErrUnexpectedEOF},
+		{"deflate 流完整但差一个字节，RST", deflateHead + deflated, true, syscall.ECONNRESET},
+		{"deflate 流完整、分块缺结束块，FIN", oneChunk("deflate", deflated), false, io.ErrUnexpectedEOF},
+		{"zstd 帧完整但差一个字节，FIN", zstdHead + strconv.Itoa(len(frame)+1) + "\r\n\r\n" + frame, false, io.ErrUnexpectedEOF},
+		{"zstd 两帧只到第一帧，FIN", zstdHead + strconv.Itoa(2*len(frame)) + "\r\n\r\n" + frame, false, io.ErrUnexpectedEOF},
+		{"zstd 帧完整、分块缺结束块，FIN", oneChunk("zstd", frame), false, io.ErrUnexpectedEOF},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			finished := make(chan struct{})   // 劫持的连接不由 Server.Close 等待，单独确认对端退出
 			gotHeaders := make(chan struct{}) // 客户端已收到响应头，之后的失败必然落在读体阶段
+			// 若误重发，由服务端次数断言报告，避免回调二次关通道引发 panic
+			markFinished := sync.OnceFunc(func() { close(finished) })
+			markHeaders := sync.OnceFunc(func() { close(gotHeaders) })
 			srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				defer markFinished()
 				conn := hijack(t, w)
-				defer func() { _ = conn.Close() }()
-				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n"+tc.sent)
+				if conn == nil {
+					return
+				}
+				defer func() {
+					if err := conn.Close(); err != nil {
+						t.Errorf("关闭测试连接失败: %v", err)
+					}
+				}()
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\n"+tc.sent); err != nil {
+					t.Errorf("发送部分响应失败: %v", err)
+					return
+				}
 				select {
 				case <-gotHeaders:
 				case <-time.After(cutWait):
 					t.Error("客户端一直没收到响应头")
 				}
 				if tc.reset {
-					_ = conn.SetLinger(0)
+					if err := conn.SetLinger(0); err != nil {
+						t.Errorf("设置连接复位失败: %v", err)
+					}
 				}
 			})
 			// 沿用 newClient 的三次重试：读体在重试层之外，服务端已处理过的 POST 不能再发一次。
 			c := newClient(t, srv.Server, func(o *httpx.Options) {
-				o.OnResponseHeaders = func(context.Context, http.Header) { close(gotHeaders) }
+				o.OnResponseHeaders = func(context.Context, http.Header) { markHeaders() }
 			})
+			t.Cleanup(c.HTTPClient.CloseIdleConnections)
+			start := time.Now()
 			body, err := c.PostForm(t.Context(), "/x", "amount=1")
+			if elapsed := time.Since(start); elapsed > c.HTTPClient.Timeout+cutWait {
+				t.Fatalf("断连后返回过慢，耗时=%v", elapsed)
+			}
+			select {
+			case <-finished:
+			case <-time.After(cutWait):
+				t.Fatal("断连后服务端处理协程没有退出")
+			}
 			t.Logf("body=%q err=%v (%T) 服务端收到 %d 次", body, err, err, srv.count())
 			re, ok := errors.AsType[*kiterrors.RetryableError](err)
 			if !ok || re.Attempts != 1 || !errors.Is(err, tc.cause) {
