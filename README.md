@@ -12,7 +12,7 @@ go get github.com/japansms40-web/gohttpkit
 ```
 
 依赖只有四个，全是公开模块，没有任何 `replace`：`brotli`、`klauspost/compress`、`golang.org/x/net`、`lumberjack`（日志文件轮转）。
-最低 Go 版本以 `go.mod` 的 `go` 指令为准（当前 1.27.1），随 Go 最新稳定版上调。
+最低 Go 版本以 `go.mod` 的 `go` 指令为准（当前 1.27.5），随 Go 最新稳定版上调。
 
 ---
 

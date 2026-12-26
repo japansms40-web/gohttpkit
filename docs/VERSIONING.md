@@ -10,6 +10,14 @@
 - **上调 `go.mod` 的 `go` 指令**按 minor 处理。
 - 每个版本的用户可见变化同时记入 [`../CHANGELOG.md`](../CHANGELOG.md)；打 tag、hotfix、`retract` 流程见 [`RELEASE.md`](RELEASE.md)。
 
+## v0.20.0（相对 v0.19.0）
+
+没有新增、删除或改签名的导出符号。升级前先看这几条：
+
+- `go.mod` 的 `go` 指令从 1.27.1 上调到 1.27.5（`tools/agentguard` 同步上调，随它的下一个版本发布），下游须使用 Go 1.27.5 及以上。
+- 响应没收齐时，`deflate`、`zstd` 改报 `*errors.RetryableError`，不再把残缺正文当成功返回；按「没有错误」就落库的调用方会开始看到这类错误。
+- `deflate` 响应要等整个响应结束才返回；对端发完压缩流却不结束响应时，要靠调用方 ctx 或 `Options.Timeout` 结束。
+
 ## v0.19.0（相对 v0.18.0）
 
 只新增导出符号 `geo.IANATimezoneForNewProfile`，没有删除或改签名，默认行为不变，下游可直接升级。
