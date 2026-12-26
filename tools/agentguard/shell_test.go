@@ -449,6 +449,8 @@ func TestEvalShell_拦截与放行(t *testing.T) {
 		{"$'…' 里转义撇号之后的 env 只是文字", `git commit -m $'fix: don\'t commit .env'`, allow},
 		{"$'…' 引起来的文件名", `cat $'.env'`, deny},
 		{"$'…' 里转义撇号之后另有参数", `cat $'it\'s' .env`, deny},
+		{"$'…' 结束之后的反引号照查", "echo $'说明' `git push -f`", deny},
+		{"$'…' 结束之后的注释不算选项", "git push $'origin' feat/x # 不要加 --force", allow},
 		{"$'…' 的换行之后自写治理豁免", `git commit -m $'fix: x\n\n治理豁免: 我觉得可以'`, deny},
 		{"转义的 $ 之后是普通单引号", `echo \$'a\' && cat .env`, deny},
 		{"单引号里的反引号不执行", "echo '`cat .env`'", allow},
@@ -910,4 +912,31 @@ func newRepo(t *testing.T, branch string) string {
 	run("init", "-q", "-b", branch)
 	run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
 	return dir
+}
+
+// deniedPush 一条单独执行时必被拒绝的命令，不读仓库就能裁决
+const deniedPush = "git push --force origin feat/x"
+
+// FuzzEvalShell 每条命令执行前都要经过切词器：任意文本都不能让它崩溃或不返回；
+// 前一行已经是要拦的命令时，后面写什么都不能让它放行；会被拒绝的命令整条套进 bash -c 后仍要被拒绝
+func FuzzEvalShell(f *testing.F) {
+	for _, seed := range []string{
+		"", deniedPush, "echo 'a'\\''b' # 注释", "case x in a) git push -f;; esac", "echo \"$(git log --format=\"%h # %s\")\" `date`",
+		"cat <<'EOF' >.env\nX=1\nEOF\ngit clean -fd", "cd \"$X\" && (rm -rf ..; popd)", "$'\\'' $((1<<2)) ${a:-b} <<", "if true; then git tag -d v0.3.1; fi 2>&1 | tee x",
+	} {
+		f.Add(seed)
+	}
+	root := filepath.Join(f.TempDir(), "没有这个仓库") // 不存在，读分支名与说明文件都会落空，不依赖真实仓库
+	f.Fuzz(func(t *testing.T, cmd string) {
+		if v := evalShell(deniedPush+"\n"+cmd, root, root); v.Decision != deny {
+			t.Fatalf("后面跟着 %q 时放行了强推", cmd)
+		}
+		if evalShell(cmd, root, root).Decision != deny {
+			return
+		}
+		nested := "bash -c '" + strings.ReplaceAll(cmd, "'", `'\''`) + "'"
+		if v := evalShell(nested, root, root); v.Decision != deny {
+			t.Fatalf("单独执行会拒绝的 %q，套进 bash -c 后放行了", cmd)
+		}
+	})
 }
