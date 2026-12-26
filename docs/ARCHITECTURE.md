@@ -56,8 +56,7 @@ gohttpkit/
 ├── .githooks/             # 本地 git 门禁（make hooks 安装）
 ├── .claude/ .cursor/ .codex/  # 各家 AI 代理的钩子配置，统一转到 scripts/agent-guard.sh
 ├── docs/                  # 本文档、代码规范、测试、工程治理、版本、发布与迁移说明
-├── .github/workflows/     # CI：test（build/vet/tidy/cover/race/char/examples）、governance、lint、vuln、secrets、commits
-├── Makefile               # 本地与 CI 质量门禁入口
+├── Makefile               # 质量门禁入口
 └── go.mod                 # 模块声明和三个直接外部依赖
 ```
 

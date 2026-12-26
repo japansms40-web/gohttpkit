@@ -31,6 +31,6 @@
 
 ## 本仓库自身的安全基线
 
-- 密钥扫描：本地 `pre-commit` + CI `gitleaks`，硬门禁。
-- 依赖漏洞：CI `govulncheck ./...`，硬门禁。
+- 密钥扫描：本地 `pre-commit`（gitleaks），硬门禁。
+- 依赖漏洞：发布前手工跑 `govulncheck ./...`，有可达漏洞不发布。
 - 编码要求见 [`docs/CODE_STANDARDS.md`](docs/CODE_STANDARDS.md) §10。

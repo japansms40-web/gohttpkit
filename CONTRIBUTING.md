@@ -8,13 +8,13 @@ clone 后先跑一次 `make hooks`，安装本地 git 门禁（pre-commit / comm
 
 ## 提交前清单
 
-本地请按顺序跑（或一条 `make ci` 对齐 CI）：
+本地请按顺序跑（或一条 `make ci` 跑完）：
 
 - [ ] `make check` —— build + vet + cover（核心库 ≥ `MIN_COVERAGE`，当前 98%）+ tidy
 - [ ] `make lint-new` —— 只对增量严格（`golangci-lint --new-from-rev`）
 - [ ] `make race` —— 并发回归（需要 C 编译器）
 - [ ] `make char` —— 对外行为锁定；改拦截器链 / 发头 / 解压 / 状态语义之前必跑
-- [ ] `make governance` —— 治理守卫：覆盖率棘轮、lint 放宽、char 删改、新增 `t.Skip`（pre-push 与 CI 也会跑）
+- [ ] `make governance` —— 治理守卫：覆盖率棘轮、lint 放宽、char 删改、新增 `t.Skip`（pre-push 也会跑）
 
 ## 评审要点（按规范章节）
 

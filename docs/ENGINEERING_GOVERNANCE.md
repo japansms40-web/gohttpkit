@@ -6,11 +6,11 @@
 ## 1. 核心原则：软约束 vs 硬门禁
 
 - **软约束**：`AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.cursor/rules/*.mdc` 只是**告诉模型该怎么写**，模型可能不遵守，人也可能忽略。它们提升一致性，但**拦不住**不合规代码。
-- **硬门禁**：由工具执行、不依赖模型自觉。按离「写代码」的距离分四层，越靠前反馈越快，越靠后越难绕过：
+- **硬门禁**：由工具执行、不依赖模型自觉。按离「写代码」的距离分两层，越靠前反馈越快：
   0. **agent 钩子**——AI 写文件 / 执行命令的当下拦截（Claude / Cursor / Codex 钩子，见 §3）。只管 AI，不管人。
   1. **本地 git 钩子**——拦 `git commit` / `git push`，秒级反馈。可被 `--no-verify` 绕过 ⇒ 定位「防手滑」。
-  2. **CI**——服务端，`--no-verify` 绕不过。
-  3. **分支保护**——**不绿 merge 不了**，「防故意」的最终防线（独立开发可选，见 §8）。
+
+  不设远端 CI，也就没有依赖它的分支保护；绕过钩子的提交要自己补跑 `make ci`（见 §6）。
 
 > 原则：**每条 MUST 都应能在 §4 对照表里找到至少一个机器强制手段**；找不到的就是「只靠自觉」，要么补工具，要么在评审清单里显式列出。
 
@@ -151,25 +151,15 @@ make hooks     # = git config core.hooksPath .githooks + chmod +x
 - 走 `.githooks/` + `core.hooksPath`，**不需要 lefthook / husky / pre-commit 框架**，只依赖 `go`、`gofmt`、（可选）`golangci-lint`、`gitleaks`。
 - 密钥扫描：装了 `gitleaks` 就用它（更准）；没装则退回内建 grep 规则。行内 `// notsecret` 或 `gitleaks:allow` 可豁免误报。
 - 关闭：`git config --unset core.hooksPath`。
-- 应急绕过：`git commit --no-verify` / `git push --no-verify`——**只在紧急情况**，且 CI 仍会拦。**AI 代理禁止使用。**
+- 应急绕过：`git commit --no-verify` / `git push --no-verify`——**只在紧急情况**，事后补跑 `make ci`。**AI 代理禁止使用。**
 
-## 6. CI（`.github/workflows/ci.yml`）
+## 6. 不设远端 CI
 
-| job | 内容 |
-|---|---|
-| `test` | agents-sync + build + vet + tidy + cover（≥ `MIN_COVERAGE`，当前 98%）+ race + char + examples |
-| `governance` | `make tools-check` + 治理守卫（PR 对比 base，push 对比 before；PR 标题 / 正文里的标记同样生效） |
-| `lint` | golangci-lint 全量 |
-| `vuln` | `govulncheck ./...` 依赖漏洞 |
-| `secrets` | gitleaks 密钥扫描 |
-| `commits` | PR 与 push 的每条提交符合提交说明规范（agentguard check-commit-msg） |
+GitHub Actions 已删除，推送后没有服务端检查。本文与其他规范里标着「CI」的强制手段，一律由本地承担：
 
-**CI 供应链规范**：
-
-- **MUST** 第三方 action 钉到完整 commit SHA（注释写版本号），不用浮动 `@v4`；由 Dependabot 升级。（待落地）
-- **MUST** CI 的 Go 使用 `stable`（当前最新稳定版，`check-latest: true`）。`golangci-lint` 用 `latest`，`govulncheck` 用 `@latest`。不把 Go 或这些工具钉在旧版本上。
-- **MUST** workflow 默认 `permissions: contents: read`，job 需要更多权限时单独声明。（✅ 已满足）
-- **MUST** race 至少在 Linux 跑。Go 只跑当前最新稳定版，不保留旧 minor 矩阵（见 RELEASE §7）。
+- **MUST** 合入前跑 `make ci`；没装钩子的克隆先跑 `make hooks`。
+- **MUST** 发布前再跑 `make ci` 不含的 `govulncheck ./...` 与 `gitleaks git .`。
+- **MUST** 发布前跑全量 `golangci-lint run`，以及 `examples/customchain`、`examples/fidelity`：`make ci` 只查增量 lint，也不跑示例。
 
 ## 7. 待落地清单（规范已定义，工具未实现）
 
@@ -190,26 +180,13 @@ make hooks     # = git config core.hooksPath .githooks + chmod +x
 13. ~~**包文档门禁**：每个 Go 包有 doc.go 与文件结构树~~ ✅ 已落地：`make check-pkg-doc`。
 14. ~~代码规则门禁~~ ✅ 已落地：`make check-style`、`make check-agents-docs`。
 
-## 8. 分支保护（独立开发：可选）
+## 8. 分支保护（可选）
 
-独立开发日常有两种够用的做法，按自己习惯选一种，**都不需要**「代码审核 / approvals / CODEOWNERS」——那是给多人协作的，独立开发开了只会把自己锁死（GitHub 不让你批准自己的 PR）。
-
-**做法 A：直接在 main 上干活（最省事）**
-- 本地钩子（pre-commit / pre-push）已经拦住绝大多数问题；push 后 CI 再兜一道。
-- 不配任何分支保护。适合快速迭代。
-
-**做法 B：也想要「CI 不绿不许合进 main」**
-只在 GitHub 网页配一次（Settings → Branches → Add branch ruleset，Target 选 `main`）：
-1. 勾 **Require status checks to pass before merging**，把 `test`、`governance`、`lint`、`vuln`、`secrets`、`commits` 设为必需（首次要先让 CI 跑过一次它们才出现在候选列表）。
-2. **不要**勾 Require approvals（或把数量设为 **0**）、**不要**勾 Require review from Code Owners——否则你自己的 PR 永远合不了。
-3. 可选勾 Require a pull request before merging（那就得走 PR 流程：开分支 → PR → CI 绿 → 自己合）。想直接 push main 就别勾这条。
-4. 建议同时勾 **Block force pushes** 与 tag 规则 **Restrict deletions / updates on `v*` tags**（已推送的 tag 不可移动，见 RELEASE §4）。
-
-> 结论：独立开发把**本地钩子 + CI（push 触发）**用好就是完整闭环。分支保护属锦上添花；**多人或多 agent 并行开发时建议启用做法 B**。
+没有远端 CI 就没有可设为必需的状态检查。只在 GitHub 网页配：**Block force pushes**，以及 tag 规则 **Restrict deletions / updates on `v*` tags**（已推送的 tag 不可移动，见 RELEASE）。
 
 ## 9. 可选的本地增强（都可跳过）
 
-- **本地对齐 CI 工具**：`go install golang.org/x/vuln/cmd/govulncheck@latest`、装 `gitleaks`、装 `golangci-lint`（不装则本地增量 lint 跳过、密钥扫描退回内建规则，CI 仍会全量跑）。
+- **补齐检查工具**：`go install golang.org/x/vuln/cmd/govulncheck@latest`、装 `gitleaks`、装 `golangci-lint`（不装则本地增量 lint 跳过、密钥扫描退回内建规则）。
 - **gitleaks 授权**：只有「组织(org)名下的私有仓」用 gitleaks-action 才需在 Secrets 配 `GITLEAKS_LICENSE`；**个人账号仓库（公开或私有）免费，无需配置**。
 - **凭据**：git remote 不要写成 `https://user:<token>@github.com/...`（明文落在 `.git/config`）；用 `gh auth login` 或系统凭据助手。
 
@@ -217,6 +194,6 @@ make hooks     # = git config core.hooksPath .githooks + chmod +x
 
 - **覆盖率门禁能不能降到 80%？** 不能随手降。`MIN_COVERAGE` 只许上调；确需下调在提交说明里单列理由——降的那一刻门禁就成摆设（独立开发尤其要自己盯住，没人替你把关）。
 - **gitleaks 误报了我的测试假 token？** 在该行加 `// notsecret`，或把路径加进 `.gitleaks.toml` 的 `allowlist.paths`。生产代码不要这么放行。
-- **pre-push 太慢？** 它跑 governance+race+char+cover，本就重。日常小步提交用 commit（只过 pre-commit），push 前一次性过重门禁；应急可 `--no-verify`，但 CI 会补上。
+- **pre-push 太慢？** 它跑 governance+race+char+cover，本就重。日常小步提交用 commit（只过 pre-commit），push 前一次性过重门禁；应急可 `--no-verify`，事后补跑 `make ci`。
 - **AI 说「测试都过了」可信吗？** 只信它贴出的命令与输出；第 0 层 `Stop` 钩子会在有 Go 改动时于收尾前强制跑 `make check`。
 - **agent 钩子误拦了正常操作？** 记下命令与裁决理由，在 `tools/agentguard/*_test.go` 补一条用例再修规则；临时需要时按 §3 用放行标记。

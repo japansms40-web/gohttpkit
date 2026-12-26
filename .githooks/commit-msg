@@ -10,7 +10,7 @@ case "$1" in
 esac
 
 if ! go run -C tools/agentguard . check-commit-msg "$msg_file"; then
-  printf '\033[31m%s\033[0m\n' "  （应急绕过：git commit --no-verify，CI 仍会拦）"
+  printf '\033[31m%s\033[0m\n' "  （应急绕过：git commit --no-verify；没有远端 CI 兜底，绕过后要补跑 make ci）"
   exit 1
 fi
 

@@ -135,7 +135,7 @@ else
 fi
 
 if [ "$failed" -ne 0 ]; then
-  red "pre-commit 未通过。修复后重试，或 git commit --no-verify 应急绕过（CI 仍会拦）。"
+  red "pre-commit 未通过。修复后重试，或 git commit --no-verify 应急绕过（没有远端 CI 兜底，绕过后要补跑 make ci）。"
   exit 1
 fi
 green "pre-commit 通过"

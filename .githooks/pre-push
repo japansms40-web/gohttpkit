@@ -19,7 +19,7 @@ make char  || step "make char（行为锁定）"
 make cover || step "make cover（覆盖率门禁 ≥ MIN_COVERAGE）"
 
 if [ "$failed" -ne 0 ]; then
-  red "pre-push 未通过。修复后重试，或 git push --no-verify 应急绕过（CI 仍会拦）。"
+  red "pre-push 未通过。修复后重试，或 git push --no-verify 应急绕过（没有远端 CI 兜底，绕过后要补跑 make ci）。"
   exit 1
 fi
 green "pre-push 通过"

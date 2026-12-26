@@ -56,7 +56,7 @@
 - `netproxy/`：代理接入；`traffic/`：TCP 层流量计数。
 - `versionreg/`：版本 / 配置注册表。
 - `errors/`：**带字段的类型错误**（非哨兵），供调用方 `errors.As` 解出字段。
-- `examples/`：`quickstart`（打真实接口）、`customchain` / `fidelity`（自带假服务器，离线可跑，CI 会跑后两个）。
+- `examples/`：`quickstart`（打真实接口）、`customchain` / `fidelity`（自带假服务器，离线可跑，发布前跑后两个）。
 - `tools/agentguard/`：AI 代理钩子与治理守卫（独立子模块，按 `tools/agentguard/vX.Y.Z` 打 tag，insgo 等下游按版本安装）；`scripts/`、`.githooks/`：启动脚本与本地 git 门禁。
 - `docs/`：架构、规范、测试、治理、版本、发布与迁移文档。
 
@@ -93,12 +93,12 @@
   逐包定位短板用 `make cover-pkg`。
 - 并发回归跑 `make race`（需要 C 编译器）。
 - 合入口径：本地 `make ci`（= `check` + `lint-new` + `race` + `char` + `agents-sync-check` + `governance` + `tools-check`）；轻量自检 `make check`。
-  与 CI 的差异：CI 的 lint 是**全量**（本地 `lint-new` 只查增量），CI 另跑 examples、`govulncheck`、密钥扫描与提交规范。
+  `make ci` 不含全量 lint、examples、`govulncheck` 与全仓密钥扫描，发布前另跑。
 - 如实报告实际跑了哪些命令与结果；没跑的说明原因，不得声称未执行的测试通过。
 
 ## 强制门禁（不是靠自觉）
 
-模型指令是软约束，真正拦得住的是下面三层，后两层与用哪个模型无关：
+模型指令是软约束，真正拦得住的是下面两层，git 钩子与用哪个模型无关：
 
 0. **agent 钩子**（`.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json` → `scripts/agent-guard.sh` → `tools/agentguard`）：
    执行命令前拦 `--no-verify`、强推、删 / 移动 / 推送 tag、`reset --hard`、`clean -f`、读写凭据（只放行 / 拒绝，不弹确认框）；
@@ -108,8 +108,8 @@
    - `pre-commit`：`gofmt`、`go vet`、`check-errors`、`check-test-layout`、`check-pkg-doc`、`check-style`、`check-agents-docs`、拒绝 `.idea/`、`golangci-lint --new-from-rev`、`go mod tidy -diff`、密钥扫描。
    - `commit-msg`：agentguard `check-commit-msg`（标题、scope 白名单、feat/fix/refactor/perf 的「测试：」行、禁会话尾注）。
    - `pre-push`：`make governance race char cover`。
-   - 应急可 `--no-verify` 绕过，但**禁止常规使用**；绕过后 CI 仍会拦。
-2. **CI**（服务端，`--no-verify` 绕不过）：`.github/workflows/ci.yml` 跑全量门禁 + 治理守卫 + 密钥扫描 + 提交规范 + 漏洞扫描。独立开发靠「本地钩子 + CI」即完整闭环；想再要「不绿不许合 main」可选配分支保护（approvals=0、不要 code-owner 审核），步骤见 `docs/ENGINEERING_GOVERNANCE.md`。
+   - 应急可 `--no-verify` 绕过，但**禁止常规使用**；没有远端 CI 兜底，绕过后要补跑 `make ci`。
+2. **不设远端 CI**：推送后没有服务端检查，合入前自己跑 `make ci`；`govulncheck ./...` 与全仓密钥扫描不在其中，发布前手工跑。
 
 治理守卫（`make governance`）拦四类改动：`MIN_COVERAGE` 下调或删除、`.golangci.yml` 放宽（关 linter / 加豁免 / 调松阈值 / 删 forbidigo 规则）、`httpx/characterization_test.go` 既有行的删改、新增 `t.Skip` / `b.Skip` / `f.Skip`。确属有意为之时，由**人**在提交说明或 PR 文本里写「治理豁免: <理由>」（放行覆盖率、lint 与 Skip），或在行首写「行为变更: <说明>」、单独一行写「行为变更」（放行 char）；agent 不得自写。
 

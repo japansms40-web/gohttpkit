@@ -11,7 +11,7 @@
 - [ ] 新增/改动的函数已按角度补测（边界 / 错误路径 / nil / 并发…），错误分支断言「是哪个错」（`docs/TESTING.md`）；覆盖率过 `make cover` 门禁
 - [ ] 没有在生产代码里引入裸魔法值（header 名 / 日志字段 key / encoding / 状态码区间）；该用枚举或具名 const（规范第 9 章）
 - [ ] 破坏性变更已升版本（0.x 升 minor），并在 `docs/VERSIONING.md` 记录
-- [ ] 未提交任何密钥 / 凭据 / 真实账号资料（`pre-commit` 与 CI gitleaks 会拦）
+- [ ] 未提交任何密钥 / 凭据 / 真实账号资料（`pre-commit` 会拦）
 - [ ] 用户可见变化已记入 `CHANGELOG.md` 的 `[Unreleased]`（纯内部重构 / 测试可勾「不适用」）
 - [ ] 未下调 `MIN_COVERAGE`、未新增 lint 豁免；新增 `//nolint` 均指定 linter 并写理由（规范第 14 章）
 - [ ] 新增依赖已说明理由与许可证（规范第 12 章）；无新增则勾此项

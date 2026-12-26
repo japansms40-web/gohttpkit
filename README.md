@@ -220,7 +220,7 @@ make race        # 并发回归（需要 C 编译器）
 make examples    # 跑两个离线示例（customchain / fidelity）；quickstart 请求真实 URL，需外网，单独跑
 ```
 
-合入前请跑 `make check`，以及 `make lint-new` 与 `make race`（CI 已覆盖这两项）。想一条命令跑合入门禁，用 `make ci`。注意与 CI 的差异：CI 上 `lint` 是**全量** `golangci-lint run`，本地 `lint-new` 只查相对 `BASE_REV` 的增量；`make ci` 不跑 examples，CI 会另跑 `customchain` / `fidelity`。
+合入前请跑 `make check`，以及 `make lint-new` 与 `make race`。想一条命令跑合入门禁，用 `make ci`。仓库不设远端 CI；`make ci` 只查相对 `BASE_REV` 的增量 lint，也不跑 examples，发布前另跑全量 `golangci-lint run` 与 `customchain`、`fidelity`。
 
 覆盖率门禁在 `make cover` 里，低于 `MIN_COVERAGE`（当前 98%）直接失败，只许调高不许调低。
 各包实时覆盖率用 `make cover-pkg` 查看（不在文档里写死数字，免得过期）。
