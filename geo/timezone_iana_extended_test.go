@@ -129,3 +129,30 @@ func TestIANATimezoneForNewProfile(t *testing.T) {
 		})
 	}
 }
+
+// TestIANATimezoneForNewProfile_同偏移地区仍取本地名称 偏移检查区分不了首都和同偏移的其他地区，旧入口仍应回落
+func TestIANATimezoneForNewProfile_同偏移地区仍取本地名称(t *testing.T) {
+	cases := []struct {
+		name    string
+		country string
+		want    string
+	}{
+		{"安提瓜不合并到波多黎各", " ag ", "America/Antigua"},
+		{"塞浦路斯取首都尼科西亚", "cy", "Asia/Nicosia"},
+		{"巴勒斯坦取约旦河西岸", "Ps", "Asia/Hebron"},
+		{"乌兹别克斯坦取首都塔什干", "uz", "Asia/Tashkent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := IANATimezoneForNewProfile(tc.country)
+			old, ok := IANATimezoneForCountry(tc.country)
+			t.Logf("国家=%q 新画像=%q 旧入口=%q 命中=%v", tc.country, got, old, ok)
+			if err != nil || got != tc.want {
+				t.Errorf("新画像时区=%q 错误=%v，应为 %q", got, err, tc.want)
+			}
+			if ok || old != "" {
+				t.Errorf("旧入口不应命中扩展国家，得到 (%q, %v)", old, ok)
+			}
+		})
+	}
+}

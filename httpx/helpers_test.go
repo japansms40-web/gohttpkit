@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -244,7 +245,9 @@ const (
 	h2FrameHeaders    = 0x1
 	h2FrameSettings   = 0x4
 	h2FrameGoAway     = 0x7
+	h2FlagEndStream   = 0x1 // HEADERS 或 DATA 携带此标志表示发送方已结束该流
 	h2FlagEndHeaders  = 0x4
+	h2StreamIDMask    = 0x7fffffff                         // 流编号占低 31 位
 	h2FrameHeadLen    = 9                                  // 帧头字节数
 	h2ClientPreface   = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" // 客户端连上后先发的固定文本
 	h2FirstStreamID   = 1                                  // 每条连接上第一个请求的流编号
@@ -270,7 +273,7 @@ func h2GoAway(code uint32, debug string) string {
 }
 
 // newRawH2Server 起一个手写帧的 HTTP/2 假服务器，制造标准库服务端做不出的断开方式：
-// 每条连接收到第一个请求头后写出 reply，随即断开。返回服务器与收到的请求数；客户端要配 trustingTransport。
+// 每条连接收完第一个请求后写出 reply，随即断开。返回服务器与收到的请求数，客户端要配 trustingTransport
 func newRawH2Server(t *testing.T, reply string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var received atomic.Int32
@@ -279,11 +282,15 @@ func newRawH2Server(t *testing.T, reply string) (*httptest.Server, *atomic.Int32
 	// 登记了 h2 之后标准库不再装自己的实现，握手完成的连接直接交到这里，返回后由标准库关闭。
 	srv.Config.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
 		"h2": func(_ *http.Server, conn *tls.Conn, _ http.Handler) {
-			if !awaitH2Request(conn) {
+			if err := awaitH2Request(conn); err != nil {
+				t.Errorf("接收 HTTP/2 请求失败: %v", err)
 				return
 			}
 			received.Add(1)
-			_, _ = io.WriteString(conn, reply)
+			if _, err := io.WriteString(conn, reply); err != nil {
+				t.Errorf("发送 HTTP/2 响应失败: %v", err)
+				return
+			}
 			// 只关写方向，再读到对方断开：直接关闭时未读的数据会变成 RST，客户端看到的就不是正常断开。
 			_ = conn.CloseWrite()
 			_, _ = io.Copy(io.Discard, conn)
@@ -294,25 +301,28 @@ func newRawH2Server(t *testing.T, reply string) (*httptest.Server, *atomic.Int32
 	return srv, &received
 }
 
-// awaitH2Request 完成 HTTP/2 开场并读到第一个请求头帧。返回：读到为 true，中途读写失败为 false。
-func awaitH2Request(conn net.Conn) bool {
+// awaitH2Request 收完第一条流的请求。只等请求头就断开会让 POST 写失败抢先覆盖读响应的错误
+func awaitH2Request(conn net.Conn) error {
 	if _, err := io.ReadFull(conn, make([]byte, len(h2ClientPreface))); err != nil {
-		return false
+		return err
 	}
 	if _, err := io.WriteString(conn, h2Frame(h2FrameSettings, 0, 0, "")); err != nil {
-		return false
+		return err
 	}
 	head := make([]byte, h2FrameHeadLen)
 	for {
 		if _, err := io.ReadFull(conn, head); err != nil {
-			return false
+			return err
 		}
 		size := int64(head[0])<<16 | int64(head[1])<<8 | int64(head[2])
 		if _, err := io.CopyN(io.Discard, conn, size); err != nil {
-			return false
+			return err
 		}
-		if head[3] == h2FrameHeaders {
-			return true
+		// SETTINGS 的 ACK 与 END_STREAM 用同一位，不能只看标志
+		stream := binary.BigEndian.Uint32(head[5:]) & h2StreamIDMask
+		requestFrame := head[3] == h2FrameHeaders || head[3] == h2FrameData
+		if stream == h2FirstStreamID && requestFrame && head[4]&h2FlagEndStream != 0 {
+			return nil
 		}
 	}
 }
@@ -325,6 +335,17 @@ func hijack(t *testing.T, w http.ResponseWriter) *net.TCPConn {
 		return nil
 	}
 	return conn.(*net.TCPConn)
+}
+
+// checkFaultCleanup 在建服务端之前登记，等连接池和监听都关闭后再检查故障是否遗留协程
+func checkFaultCleanup(t *testing.T) {
+	t.Helper()
+	before := runtime.NumGoroutine()
+	t.Cleanup(func() {
+		if !waitUntil(faultSlack, func() bool { return runtime.NumGoroutine() <= before }) {
+			t.Errorf("故障演练后协程未回落，开始=%d 结束=%d", before, runtime.NumGoroutine())
+		}
+	})
 }
 
 // waitUntil 在上限内轮询 cond。返回：条件成立为 true，到上限仍不成立为 false。

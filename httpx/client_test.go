@@ -689,6 +689,7 @@ func TestDo_连接阶段故障按时返回并归类(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
 			peer := newRawServer(t, tc.serve)
 			opts := httpx.Options{
 				Headers: httpx.StaticHeaders{Base: "https://" + peer.addr},
@@ -704,7 +705,7 @@ func TestDo_连接阶段故障按时返回并归类(t *testing.T) {
 			start := time.Now()
 			_, err := c.Get(t.Context(), "/x", nil)
 			elapsed := time.Since(start)
-			t.Logf("耗时=%v 连接数=%d err=%v (%T)", elapsed, peer.accepted.Load(), err, err)
+			t.Logf("耗时=%v 连接数=%d 错误=%T", elapsed, peer.accepted.Load(), err)
 			assertElapsed(t, elapsed, faultTimeout, tc.byTimeout)
 			assertSendFailure(t, err, tc.retryable)
 			if isTimeout(err) != tc.byTimeout || !strings.Contains(err.Error(), tc.text) {
@@ -720,21 +721,23 @@ func TestDo_连接阶段故障按时返回并归类(t *testing.T) {
 func TestDo_代理拒绝凭据时不重试而目标不可达时重试(t *testing.T) {
 	// 与上一个用例的归类对应：凭据错换多少次连接都一样，目标不可达可能只是代理出口的瞬时状态。
 	cases := []struct {
-		name  string
-		proxy string
-		serve func(conn net.Conn)
-		conns int32 // 代理应收到的连接数，等于尝试次数
+		name      string
+		proxy     string
+		serve     func(conn net.Conn)
+		conns     int32 // 代理应收到的连接数，等于尝试次数
+		retryable bool
 	}{
-		{"SOCKS5 代理不接受任何认证方式", "socks5", replyThenClose("\x05\xff"), 1},
-		{"SOCKS5 代理判定账密错误", "socks5", replyThenClose("\x05\x02", "\x01\x01"), 1},
+		{"SOCKS5 代理不接受任何认证方式", "socks5", replyThenClose("\x05\xff"), 1, false},
+		{"SOCKS5 代理判定账密错误", "socks5", replyThenClose("\x05\x02", "\x01\x01"), 1, false},
 		{
 			"HTTP 代理拒绝 CONNECT 的账密", "http",
-			replyThenClose("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"), 1,
+			replyThenClose("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"), 1, false,
 		},
-		{"SOCKS5 代理回复主机不可达", "socks5", replyThenClose("\x05\x00", socksHostUnreachable), 4},
+		{"SOCKS5 代理回复主机不可达", "socks5", replyThenClose("\x05\x00", socksHostUnreachable), 4, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
 			peer := newRawServer(t, tc.serve)
 			c := newClientWith(t, httpx.Options{
 				Headers:  httpx.StaticHeaders{Base: unroutedBase},
@@ -742,11 +745,14 @@ func TestDo_代理拒绝凭据时不重试而目标不可达时重试(t *testing
 				Timeout:  faultFallback,
 				Retry:    httpx.WithRetry(3, time.Millisecond, 0),
 			})
+			start := time.Now()
 			_, err := c.Get(t.Context(), "/x", nil)
-			t.Logf("连接数=%d err=%v (%T)", peer.accepted.Load(), err, err)
+			assertElapsed(t, time.Since(start), faultFallback, false)
+			t.Logf("连接数=%d 错误=%T", peer.accepted.Load(), err)
 			if err == nil {
 				t.Fatal("代理没有放行，请求应失败")
 			}
+			assertProxyFailure(t, err, tc.retryable, tc.conns)
 			if got := peer.accepted.Load(); got != tc.conns {
 				t.Fatalf("代理收到 %d 条连接, want %d", got, tc.conns)
 			}
@@ -754,7 +760,21 @@ func TestDo_代理拒绝凭据时不重试而目标不可达时重试(t *testing
 	}
 }
 
+// assertProxyFailure 核对拒绝时的发送错误和可重试错误耗尽时的尝试次数
+func assertProxyFailure(t *testing.T, err error, wantRetryable bool, attempts int32) {
+	t.Helper()
+	re, retryable := errors.AsType[*kiterrors.RetryableError](err)
+	se, send := errors.AsType[*kiterrors.Error](err)
+	if retryable != wantRetryable || send == wantRetryable || (send && se.Op != "interceptor.send_request") {
+		t.Fatalf("代理错误归类不符，错误=%T 应可重试=%v", err, wantRetryable)
+	}
+	if retryable && re.Attempts != int(attempts) {
+		t.Fatalf("错误记录了 %d 次尝试，应为 %d 次", re.Attempts, attempts)
+	}
+}
+
 func TestDo_TLS握手超时先于单次超时生效(t *testing.T) {
+	checkFaultCleanup(t)
 	peer := newRawServer(t, replyThenHold())
 	tr, err := httpx.NewTransport("")
 	if err != nil {
@@ -796,6 +816,7 @@ func TestDo_响应头迟迟不来时按响应头超时返回(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
 			srv := startRecording(t, tc.h2, tc.serve)
 			c := newClient(t, srv.Server, func(o *httpx.Options) {
 				o.Retry = httpx.NoRetry()
@@ -880,6 +901,7 @@ func TestDo_服务端声明关闭连接后下一次请求换新连接(t *testing
 func TestDo_空闲连接被服务端关掉后下一次请求换新连接(t *testing.T) {
 	for _, m := range replayMethods {
 		t.Run(m.method, func(t *testing.T) {
+			checkFaultCleanup(t)
 			idle := make(chan struct{})    // 第一次请求已返回，连接回到空闲池
 			dropped := make(chan struct{}) // 客户端发现服务端断开，也关掉了自己这一端
 			srv := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -907,7 +929,9 @@ func TestDo_空闲连接被服务端关掉后下一次请求换新连接(t *test
 				t.Fatal("服务端断开后，客户端没有关闭空闲连接")
 			}
 
+			start := time.Now()
 			got, err = c.Do(t.Context(), httpx.RequestSpec{Method: m.method, Path: "/second", Body: m.body})
+			assertElapsed(t, time.Since(start), c.HTTPClient.Timeout, false)
 			if err != nil || string(got) != "again" {
 				t.Fatalf("第二次请求 body=%q err=%v", got, err)
 			}
@@ -946,6 +970,7 @@ func TestDo_复用的连接收到请求后断开时只有GET自动重发(t *test
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
 			var cut atomic.Bool
 			srv := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/first" || cut.Swap(true) {
@@ -962,7 +987,9 @@ func TestDo_复用的连接收到请求后断开时只有GET自动重发(t *test
 			if _, err := c.Get(t.Context(), "/first", nil); err != nil {
 				t.Fatalf("第一次请求失败: %v", err)
 			}
+			start := time.Now()
 			got, err := c.Do(t.Context(), tc.spec)
+			assertElapsed(t, time.Since(start), c.HTTPClient.Timeout, false)
 			t.Logf("body=%q err=%v (%T)", got, err, err)
 			assertTrace(t, srv, tc.want...)
 			if (err == nil) != tc.ok || (string(got) == "ok") != tc.ok {

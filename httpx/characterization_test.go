@@ -13,14 +13,17 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1773,5 +1776,409 @@ func TestTransaction_快照头与后续改写隔离(t *testing.T) {
 	}
 	if got := txn.RespHeaders["Set-Cookie"]; len(got) != 1 || got[0] != "a=1" {
 		t.Fatalf("RespHeaders 切片被就地改写: %v", txn.RespHeaders["Set-Cookie"])
+	}
+}
+
+// TestRetry_POST响应头超时后只读查证 区分保留重试层但关闭重试、下游用 Without 移除整层两种错误契约
+func TestRetry_POST响应头超时后只读查证(t *testing.T) {
+	cases := []struct {
+		name          string
+		policy        *httpx.RetryPolicy
+		removeRetry   bool
+		wantTransport bool
+		wantRetryable bool
+	}{
+		{name: "关闭重试仍有尝试次数", policy: httpx.NoRetry(), wantRetryable: true},
+		{name: "移除重试层保留发送错误", removeRetry: true, wantTransport: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
+			var writes atomic.Int32
+			srv := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					// 夹具已收完请求体，模拟写入生效后回包丢失
+					writes.Add(1)
+					select {
+					case <-r.Context().Done():
+					case <-time.After(faultFallback):
+						t.Error("客户端没有结束超时的写请求")
+					}
+					return
+				}
+				if _, err := fmt.Fprint(w, writes.Load()); err != nil {
+					t.Errorf("返回写入次数失败: %v", err)
+				}
+			})
+			c := newClient(t, srv.Server, func(o *httpx.Options) {
+				o.Retry = tc.policy
+				o.Timeout = faultFallback
+				o.ResponseHeaderTimeout = faultTimeout
+			})
+			t.Cleanup(c.HTTPClient.CloseIdleConnections)
+			if tc.removeRetry {
+				c = c.WithChain(httpx.Without(c.Interceptors(), func(it httpx.Interceptor) bool {
+					return reflect.TypeOf(it) == reflect.TypeOf(interceptor.NewRetryInterceptor())
+				}))
+			}
+
+			start := time.Now()
+			body, err := c.PostForm(t.Context(), "/write", "amount=1")
+			elapsed := time.Since(start)
+			t.Logf("写入次数=%d 错误=%T 耗时=%v", writes.Load(), err, elapsed)
+			assertElapsed(t, elapsed, faultTimeout, true)
+			if body != nil || !isTimeout(err) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("未保留等响应头超时: 正文字节数=%d 错误=%T", len(body), err)
+			}
+			_, transport := errors.AsType[*httpx.TransportError](err)
+			re, retryable := errors.AsType[*kiterrors.RetryableError](err)
+			if transport != tc.wantTransport || retryable != tc.wantRetryable || (retryable && re.Attempts != 1) {
+				t.Fatalf("错误链不符: 发送错误=%v 可重试错误=%v", transport, retryable)
+			}
+			if c.SnapshotResponseStatusCode() != 0 || c.SnapshotResponseHeaders() != nil {
+				t.Fatal("超时不能生成响应快照")
+			}
+
+			got, err := c.Get(t.Context(), "/status", nil)
+			if err != nil || string(got) != "1" || c.SnapshotResponseStatusCode() != http.StatusOK {
+				t.Fatalf("查证应只写入一次: 次数=%q 错误=%T", got, err)
+			}
+			assertTrace(t, srv, "1 POST /write", "2 GET /status")
+		})
+	}
+}
+
+// TestRetry_默认POST重发原文且只回写最终响应 显式传 WithRetry 会掩盖默认次数变化，这里保留 nil 策略
+func TestRetry_默认POST重发原文且只回写最终响应(t *testing.T) {
+	checkFaultCleanup(t)
+	const attempts = 4 // 默认首发加三次重试
+	const payload = "item=1&note=a%2Bb"
+	var hits atomic.Int32
+	srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) < attempts {
+			conn := hijack(t, w)
+			if conn == nil {
+				return
+			}
+			if err := conn.Close(); err != nil {
+				t.Errorf("断开连接失败: %v", err)
+			}
+			return
+		}
+		w.Header().Set("X-Result", "done")
+		w.WriteHeader(http.StatusCreated)
+	})
+	var updates []string
+	var snapshots []*httpx.Transaction
+	sink := interceptor.NewTransactionInterceptor(func(tx *httpx.Transaction) {
+		snapshots = append(snapshots, tx)
+	})
+	c := newClientWith(t, httpx.Options{
+		Headers:      &countingHeaders{base: srv.URL},
+		Timeout:      faultFallback,
+		Interceptors: httpx.Prepend(interceptor.DefaultChain(), sink),
+		OnResponseHeaders: func(_ context.Context, h http.Header) {
+			updates = append(updates, h.Get("X-Result"))
+		},
+	})
+	t.Cleanup(c.HTTPClient.CloseIdleConnections)
+	start := time.Now()
+	if _, err := c.PostForm(t.Context(), "/write", payload); err != nil {
+		t.Fatalf("第四次请求应成功，收到 %d 次，错误=%T", hits.Load(), err)
+	}
+	assertElapsed(t, time.Since(start), faultFallback, false)
+	srv.Close()
+	if hits.Load() != attempts || len(srv.bodies) != attempts {
+		t.Fatalf("服务端收到 %d 次，应为 %d 次", hits.Load(), attempts)
+	}
+	for i, r := range srv.all() {
+		if r.Method != http.MethodPost || string(srv.bodies[i]) != payload || r.Header.Get("X-Seq") != fmt.Sprint(i+1) {
+			t.Errorf("第 %d 次发送未保持原文或未重建请求头", i+1)
+		}
+	}
+	if !slices.Equal(updates, []string{"done"}) || len(snapshots) != 1 {
+		t.Fatalf("回写=%q 快照数=%d，均应只发生一次", updates, len(snapshots))
+	}
+	tx := snapshots[0]
+	if tx.Status != http.StatusCreated || tx.ReqBody != payload || !slices.Equal(tx.ReqHeaders["x-seq"], []string{"1"}) {
+		t.Fatal("快照应保留首发请求头和正文、最终响应状态")
+	}
+}
+
+// TestDo_重定向超限时不因路径关键词重发POST 同时检查每一跳实际收到的查询串、来源和严格白名单
+func TestDo_重定向超限时不因路径关键词重发POST(t *testing.T) {
+	checkFaultCleanup(t)
+	const path = "/geofence" // 含 eof，不能触发网络错误关键词
+	const limit = 10         // 首次发送也计入重定向上限
+	srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", path+"?next=timeout")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
+	c := newClient(t, srv.Server, nil)
+	t.Cleanup(c.HTTPClient.CloseIdleConnections)
+	start := time.Now()
+	_, err := c.Do(t.Context(), httpx.RequestSpec{
+		Method: http.MethodPost,
+		Path:   path + "?page=1",
+		Params: url.Values{"sort": {"asc"}},
+		Body:   "item=1",
+		HeaderWhitelist: map[string]string{
+			"Referer": "",
+			"X-Mode":  "upper",
+			"x-mode":  "lower",
+		},
+	})
+	assertElapsed(t, time.Since(start), c.HTTPClient.Timeout, false)
+	ue, ok := errors.AsType[*url.Error](err)
+	if !ok || ue.Err.Error() != "stopped after 10 redirects" {
+		t.Fatalf("未保留重定向超限原因，错误=%T", err)
+	}
+	assertSendFailure(t, err, false)
+	if kiterrors.IsRetryableNetworkError(err) || srv.count() != limit {
+		t.Fatalf("重定向超限不应重试，服务端收到 %d 次", srv.count())
+	}
+	requests := srv.all()
+	if got := requests[0].URL.RawQuery; got != "page=1&sort=asc" {
+		t.Fatalf("首跳查询串=%q", got)
+	}
+	for i, r := range requests {
+		if r.Method != http.MethodPost || !slices.Equal(r.Header.Values("X-Mode"), []string{"lower"}) {
+			t.Errorf("第 %d 跳未保留 POST 或严格白名单的唯一小写值", i+1)
+		}
+		if !slices.Equal(r.Header.Values("Referer"), []string{srv.URL + path}) {
+			t.Errorf("第 %d 跳来源头应只有首跳路径", i+1)
+		}
+	}
+}
+
+// TestBodyDecode_写请求遇到压缩的服务端错误 缓存和回写先于解压，5xx 不会触发传输重试
+func TestBodyDecode_写请求遇到压缩的服务端错误(t *testing.T) {
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	if _, err := zw.Write([]byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name          string
+		encoding      string
+		data          []byte
+		declared      int
+		chain         httpx.Interceptors
+		wantBody      []byte
+		wantStatusErr bool
+		wantTruncated bool
+	}{
+		{
+			name:     "默认链放行带编码头的空体",
+			encoding: "gzip",
+			wantBody: []byte{},
+		},
+		{
+			name:          "状态语义层能识别带编码头的空体",
+			encoding:      "gzip",
+			chain:         interceptor.APIChain(nil),
+			wantStatusErr: true,
+		},
+		{
+			name:     "带正文的zlib封装交给上层查证",
+			encoding: "deflate",
+			chain:    interceptor.APIChain(nil),
+			data:     compressed.Bytes(),
+			declared: compressed.Len(),
+			wantBody: []byte("pending"),
+		},
+		{
+			name:          "zstd首字节缺失保留断连原因",
+			encoding:      "zstd",
+			declared:      1,
+			wantTruncated: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
+			srv := newRecordingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-Stage", "accepted")
+				w.Header().Set("Content-Encoding", tc.encoding)
+				w.Header().Set("Content-Length", fmt.Sprint(tc.declared))
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if _, err := w.Write(tc.data); err != nil {
+					t.Errorf("写响应失败: %v", err)
+				}
+			})
+			var updates []string
+			c := newClient(t, srv.Server, func(o *httpx.Options) {
+				o.Interceptors = tc.chain
+				o.Timeout = faultFallback
+				o.OnResponseHeaders = func(_ context.Context, h http.Header) {
+					updates = append(updates, h.Get("X-Stage"))
+				}
+			})
+			t.Cleanup(c.HTTPClient.CloseIdleConnections)
+			start := time.Now()
+			body, err := c.PostForm(t.Context(), "/write", "item=1")
+			assertElapsed(t, time.Since(start), faultFallback, false)
+			t.Logf("编码=%s 声明=%d 实收=%d 错误=%T", tc.encoding, tc.declared, len(body), err)
+			if (body == nil) != (tc.wantBody == nil) || !bytes.Equal(body, tc.wantBody) {
+				t.Fatalf("正文=%#v，应为 %#v", body, tc.wantBody)
+			}
+			statusErr := kiterrors.IsHTTPStatus(err, http.StatusServiceUnavailable)
+			re, retryable := errors.AsType[*kiterrors.RetryableError](err)
+			if (err != nil) != (tc.wantStatusErr || tc.wantTruncated) ||
+				statusErr != tc.wantStatusErr || retryable != tc.wantTruncated {
+				t.Fatalf("错误=%T，应为状态错误=%v 截断=%v", err, tc.wantStatusErr, tc.wantTruncated)
+			}
+			if retryable && (re.Attempts != 1 || !errors.Is(err, io.ErrUnexpectedEOF) ||
+				!errors.Is(re.LastError, io.ErrUnexpectedEOF)) {
+				t.Fatal("截断错误应保留一次尝试及底层 unexpected EOF")
+			}
+			if srv.count() != 1 || !slices.Equal(updates, []string{"accepted"}) {
+				t.Fatalf("服务端收到 %d 次，回写=%q，均应恰好一次", srv.count(), updates)
+			}
+			if c.SnapshotResponseStatusCode() != http.StatusServiceUnavailable ||
+				c.SnapshotResponseHeaders().Get("X-Stage") != "accepted" {
+				t.Fatal("读体或归类失败也应保留已收到的状态码与响应头")
+			}
+		})
+	}
+}
+
+// TestRetry_自定义策略接管代理拒绝的归类 下游显式给出策略后，默认拒绝规则不能先短路
+func TestRetry_自定义策略接管代理拒绝的归类(t *testing.T) {
+	cases := []struct {
+		name            string
+		custom          bool
+		wantConnections int32
+		wantDecisions   int
+		wantRetryable   bool
+	}{
+		{name: "默认策略收到拒绝立即结束", wantConnections: 1},
+		{
+			name:            "自定义策略每次都能看到原始拒绝",
+			custom:          true,
+			wantConnections: 2,
+			wantDecisions:   2,
+			wantRetryable:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFaultCleanup(t)
+			peer := newRawServer(t, replyThenClose("\x05\xff"))
+			policy := httpx.WithRetry(1, time.Millisecond, 0)
+			var decisions int
+			if tc.custom {
+				policy.IsRetryable = func(err error) bool {
+					decisions++
+					_, ok := errors.AsType[*url.Error](err)
+					return ok && strings.Contains(err.Error(), "no acceptable authentication methods")
+				}
+			}
+			c := newClientWith(t, httpx.Options{
+				Headers:  httpx.StaticHeaders{Base: unroutedBase},
+				ProxyURL: "socks5://" + peer.addr,
+				Timeout:  faultTimeout,
+				Retry:    policy,
+			})
+			t.Cleanup(c.HTTPClient.CloseIdleConnections)
+			start := time.Now()
+			_, err := c.Get(t.Context(), "/check", nil)
+			assertElapsed(t, time.Since(start), faultTimeout, false)
+			t.Logf("连接数=%d 策略调用=%d 错误=%T", peer.accepted.Load(), decisions, err)
+			assertProxyFailure(t, err, tc.wantRetryable, tc.wantConnections)
+			if peer.accepted.Load() != tc.wantConnections || decisions != tc.wantDecisions {
+				t.Fatalf("应有 %d 次连接和 %d 次自定义判定", tc.wantConnections, tc.wantDecisions)
+			}
+		})
+	}
+}
+
+// TestBodyDecode_HTTP2取消一条读体中的写请求不影响同连接的另一条 先收到首个响应头再并发请求，确保复用同一连接
+func TestBodyDecode_HTTP2取消一条读体中的写请求不影响同连接的另一条(t *testing.T) {
+	checkFaultCleanup(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("调用方停止等待 timeout")
+	flushed := make(chan struct{})
+	reading := make(chan struct{})
+	stopped := make(chan struct{})
+	var calls atomic.Int32
+	srv := newH2RecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			defer close(stopped)
+			w.Header().Set("X-Part", "first")
+			w.Header().Set("Content-Encoding", "gzip")
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Errorf("发送响应头失败: %v", err)
+				return
+			}
+			close(flushed)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(faultFallback):
+				t.Error("服务端未收到流取消")
+			}
+			return
+		}
+		cancel(cause)
+		w.Header().Set("X-Part", "second")
+		if _, err := w.Write([]byte("done")); err != nil {
+			t.Errorf("第二条流写响应失败: %v", err)
+		}
+	})
+	c := newClient(t, srv.Server, func(o *httpx.Options) {
+		o.Transport = trustingTransport(t, srv.Server)
+		o.Timeout = faultFallback
+		o.OnResponseHeaders = func(_ context.Context, h http.Header) {
+			if h.Get("X-Part") == "first" {
+				close(reading)
+			}
+		}
+	})
+	t.Cleanup(c.HTTPClient.CloseIdleConnections)
+	var first []byte
+	var firstErr error
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		first, firstErr = c.PostForm(ctx, "/write", "item=1")
+	}()
+	// 客户端收到头时，服务端的 Flush 可能还没返回。此时取消会让 Flush 自己报流已关闭。
+	for _, ready := range []<-chan struct{}{flushed, reading} {
+		select {
+		case <-ready:
+		case <-time.After(faultSlack):
+			t.Fatal("第一条流未完成响应头的发送和接收")
+		}
+	}
+	body, err := c.PostForm(t.Context(), "/write", "item=1")
+	select {
+	case <-done:
+	case <-time.After(faultSlack):
+		t.Fatal("取消后读体没有及时返回")
+	}
+	assertElapsed(t, time.Since(start), faultSlack, false)
+	read, ok := errors.AsType[*httpx.ReadResponseBodyError](firstErr)
+	if first != nil || !ok || read.Encoding != httpx.EncodingGzip || !errors.Is(firstErr, context.Canceled) {
+		t.Fatalf("第一条流应保留取消原因，正文=%q 错误=%T", first, firstErr)
+	}
+	if _, retryable := errors.AsType[*kiterrors.RetryableError](firstErr); retryable {
+		t.Fatal("调用方取消不应归为可重试")
+	}
+	if err != nil || string(body) != "done" || c.SnapshotResponseHeaders().Get("X-Part") != "second" {
+		t.Fatalf("第二条流应独立完成，正文=%q 错误=%T", body, err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(faultSlack):
+		t.Fatal("第一条流没有收尾")
+	}
+	assertTrace(t, srv, "1 POST /write", "1 POST /write")
+	if srv.last().ProtoMajor != 2 {
+		t.Fatal("应通过 HTTP/2 复用连接")
 	}
 }

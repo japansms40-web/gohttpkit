@@ -3,6 +3,7 @@ package interceptor_test
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -65,14 +66,17 @@ func TestTransaction_成功sink字段与Clone隔离(t *testing.T) {
 	if _, err := c.PostForm(t.Context(), "/create", "a=1"); err != nil {
 		t.Fatal(err)
 	}
-	if liveHeader != nil {
-		liveHeader.Set("x-server", "mutated-after-sink")
+	if !slices.Equal(liveHeader.Values("X-Server"), []string{"kit"}) {
+		t.Fatal("未捕获原始响应头，无法验证快照隔离")
 	}
+	// 直接改值切片才能检出只复制了 map 的浅拷贝
+	liveHeader.Values("X-Server")[0] = "mutated-after-sink"
+	liveHeader.Set("X-Server", "replaced-after-sink")
 	if txn == nil {
 		t.Fatal("成功路径 sink 必须回调")
 	}
-	t.Logf("txn method=%s status=%d req=%q resp=%q proxy=%q exit=%q asn=%q dur=%d x-server=%v",
-		txn.Method, txn.Status, txn.ReqBody, txn.RespBody, txn.Proxy, txn.ExitIP, txn.ASN, txn.DurationMS, txn.RespHeaders["X-Server"])
+	t.Logf("方法=%s 状态=%d 请求字节=%d 响应字节=%d 耗时=%dms",
+		txn.Method, txn.Status, txn.ReqBodyLen, txn.RespBodyLen, txn.DurationMS)
 	if txn.Method != http.MethodPost || txn.Status != http.StatusCreated {
 		t.Fatalf("method/status = %s/%d", txn.Method, txn.Status)
 	}
@@ -83,7 +87,7 @@ func TestTransaction_成功sink字段与Clone隔离(t *testing.T) {
 		t.Fatalf("RespBody=%q len=%d", txn.RespBody, txn.RespBodyLen)
 	}
 	if txn.Proxy != "socks5://gw.example:1080" || txn.ExitIP != "203.0.113.10" || txn.ASN != "AS64500" {
-		t.Fatalf("出口元数据丢失: %+v", txn)
+		t.Fatal("出口元数据与客户端配置不一致")
 	}
 	if txn.DurationMS < 0 {
 		t.Fatalf("DurationMS=%d", txn.DurationMS)
@@ -95,6 +99,6 @@ func TestTransaction_成功sink字段与Clone隔离(t *testing.T) {
 		}
 	}
 	if gotServer != "kit" {
-		t.Fatalf("Clone 隔离失败：后续改 Header 污染了快照, got %q headers=%v", gotServer, txn.RespHeaders)
+		t.Fatalf("后续改响应头污染了快照，X-Server=%q", gotServer)
 	}
 }
